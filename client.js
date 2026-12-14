@@ -155,9 +155,19 @@ window.__ModuleLoader__.load({
       }
 
       function handleToggleScript(id) {
-        setScripts((prev) =>
-          prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled, updatedAt: new Date().toISOString() } : s))
-        );
+        const target = scripts.find((s) => s.id === id);
+        if (!target) return;
+        const nextEnabled = !target.enabled;
+        const updated = { ...target, enabled: nextEnabled, updatedAt: new Date().toISOString() };
+        setScripts((prev) => prev.map((s) => (s.id === id ? updated : s)));
+        if (nextEnabled) {
+          if (!config.enabled) {
+            setConfig((prev) => ({ ...prev, enabled: true }));
+          }
+          handleRunScript(updated, true);
+        } else {
+          appendLog('warn', `⏹ 已禁用脚本: ${target.name}`);
+        }
       }
 
       function handleDeleteScript(id) {
@@ -205,9 +215,9 @@ window.__ModuleLoader__.load({
         return [{ name: fileName, code: rawCode }];
       }
 
-      function handleRunScript(script) {
+      function handleRunScript(script, forceEnable = false) {
         if (!script) return;
-        if (!config.enabled) {
+        if (!forceEnable && !config.enabled) {
           appendLog('warn', '酒馆助手总开关已关闭，请先点击右上角“总开关”开启后再运行脚本。');
           return;
         }
@@ -652,15 +662,6 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { style: { display: 'flex', gap: '8px' } },
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        style: btnStyle(true),
-                        onClick: () => handleRunScript(selectedScript),
-                      },
-                      '运行脚本'
-                    ),
                     h(
                       'button',
                       {
