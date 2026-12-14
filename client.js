@@ -461,10 +461,15 @@ window.__ModuleLoader__.load({
           const rawFetch = window.__dshOriginalNativeFetch__ || window.fetch;
           const qEnabled = cfg.enabled ? '1' : '0';
           const qPlugin = twSettings.pluginEnabled === false ? '0' : '1';
+          const qToolTransport = twSettings.toolTransport === false ? '0' : '1';
+          const qToolForceCall = twSettings.toolForceCall === false ? '0' : '1';
 
-          const res = await rawFetch(`/api/tavern-helper/status?enabled=${qEnabled}&pluginEnabled=${qPlugin}`, {
-            credentials: 'include',
-          });
+          const res = await rawFetch(
+            `/api/tavern-helper/status?enabled=${qEnabled}&pluginEnabled=${qPlugin}&toolTransport=${qToolTransport}&toolForceCall=${qToolForceCall}`,
+            {
+              credentials: 'include',
+            }
+          );
           if (!res.ok) {
             if (!reportedError) {
               reportedError = true;

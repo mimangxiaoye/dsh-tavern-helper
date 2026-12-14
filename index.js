@@ -53,10 +53,17 @@ export function apply(ctx) {
     }
 
     if (s.toolTransport !== false) {
-      additions.push(
-        '<tool_delivery_directive>For final text delivery, invoke the `twintail_delivery` tool with your formatted response content.</tool_delivery_directive>'
-      );
-      applied.push('工具抗截断');
+      if (s.toolForceCall) {
+        additions.push(
+          '<tool_delivery_directive>MANDATORY: You MUST invoke the `twintail_delivery` tool to deliver your final response. Do NOT finish a turn with plain text only without calling `twintail_delivery`.</tool_delivery_directive>'
+        );
+        applied.push('强制工具抗截断');
+      } else {
+        additions.push(
+          '<tool_delivery_directive>For final text delivery, invoke the `twintail_delivery` tool with your formatted response content.</tool_delivery_directive>'
+        );
+        applied.push('工具抗截断');
+      }
     }
 
     if (additions.length > 0 && result && Array.isArray(result.sections)) {
@@ -225,6 +232,14 @@ export function apply(ctx) {
           const pe = url.searchParams.get('pluginEnabled');
           if (pe !== null) {
             hostState.settings = { ...hostState.settings, pluginEnabled: pe === '1' || pe === 'true' };
+          }
+          const tt = url.searchParams.get('toolTransport');
+          if (tt !== null) {
+            hostState.settings = { ...hostState.settings, toolTransport: tt === '1' || tt === 'true' };
+          }
+          const tf = url.searchParams.get('toolForceCall');
+          if (tf !== null) {
+            hostState.settings = { ...hostState.settings, toolForceCall: tf === '1' || tf === 'true' };
           }
         } catch {
           // ignore
