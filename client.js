@@ -418,6 +418,16 @@ window.__ModuleLoader__.load({
               },
               config.enabled ? '总开关：已开启' : '总开关：已关闭'
             ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: btnStyle(false),
+                onClick: () => window.location.reload(),
+                title: '重新加载界面以应用最新插件代码，无需重启软件',
+              },
+              '热刷新'
+            ),
             h('input', {
               ref: fileInputRef,
               type: 'file',
