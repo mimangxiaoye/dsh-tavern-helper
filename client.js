@@ -363,6 +363,7 @@ window.__ModuleLoader__.load({
 
         const fakePayload = JSON.stringify({
           chat_completion_source: 'custom',
+          type: 'normal',
           model: reqEntry.model || 'gemini-4-hydrogen',
           stream: true,
           messages,
@@ -385,18 +386,21 @@ window.__ModuleLoader__.load({
         const isErr = reqEntry.status === 'error';
         const estOutTokens = reqEntry.outputTokens || Math.max(1, Math.round((reqEntry.chars || 0) / 2.2));
         const estInTokens = reqEntry.inputTokens || summary.finalInputTokens || summary.rawInputTokens || 0;
+        const tokPerSec = reqEntry.durationMs > 0 ? Number(((estOutTokens * 1000) / reqEntry.durationMs).toFixed(1)) : 0;
 
         const snap = {
           ...summary,
           id: runId,
           time: reqEntry.startedAt || Date.now(),
           phase: isDone ? 'done' : isErr ? 'error' : 'streaming',
-          requestTier: summary.requestTier || 'story',
+          requestTier: 'story',
+          tierReason: 'DSH Host 真实请求监控',
           model: reqEntry.model || summary.model || 'gemini-4-hydrogen',
           channel: `${reqEntry.provider || 'dsh'}:${reqEntry.model || 'unknown'}`,
           rawInputTokens: estInTokens,
           finalInputTokens: estInTokens,
           estimatedOutputTokens: estOutTokens,
+          outputTokensPerSec: tokPerSec,
           recoveredChars: reqEntry.chars || 0,
           endedCleanly: isDone ? true : isErr ? false : null,
           streamed: true,
