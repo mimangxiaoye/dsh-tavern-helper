@@ -396,6 +396,8 @@ window.__ModuleLoader__.load({
           requestTier: 'story',
           tierReason: 'DSH Host 真实请求监控',
           toolName: reqEntry.toolUsed ? 'twintail_delivery' : summary.toolName || '',
+          toolUsed: Boolean(reqEntry.toolUsed),
+          toolCalled: Boolean(reqEntry.toolUsed),
           toolTransportUsed: Boolean(reqEntry.toolUsed),
           model: reqEntry.model || summary.model || 'gemini-4-hydrogen',
           channel: `${reqEntry.provider || 'dsh'}:${reqEntry.model || 'unknown'}`,
