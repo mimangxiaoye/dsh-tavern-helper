@@ -582,16 +582,26 @@ window.__ModuleLoader__.load({
                         )
                       ),
                       h(
-                        'input',
+                        'button',
                         {
-                          type: 'checkbox',
-                          checked: s.enabled,
-                          onChange: (e) => {
+                          type: 'button',
+                          onClick: (e) => {
                             e.stopPropagation();
                             handleToggleScript(s.id);
                           },
-                          title: s.enabled ? '已启用' : '已禁用',
-                        }
+                          style: {
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            border: '1px solid var(--border-color, rgba(148, 163, 184, 0.35))',
+                            background: s.enabled ? '#16a34a' : 'transparent',
+                            color: s.enabled ? '#ffffff' : 'inherit',
+                            fontSize: '11px',
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                          },
+                          title: s.enabled ? '点击禁用此脚本' : '点击启用此脚本',
+                        },
+                        s.enabled ? '已启用' : '已禁用'
                       )
                     )
                   )
