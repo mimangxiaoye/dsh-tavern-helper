@@ -381,7 +381,7 @@ window.__ModuleLoader__.load({
           // ignore prepareRequest fallback
         }
 
-        const runId = 10000 + Number(reqEntry.id || 1);
+        const runId = Number(reqEntry.startedAt || Date.now());
         const isDone = reqEntry.status === 'done';
         const isErr = reqEntry.status === 'error';
         const estOutTokens = reqEntry.outputTokens || Math.max(1, Math.round((reqEntry.chars || 0) / 2.2));
