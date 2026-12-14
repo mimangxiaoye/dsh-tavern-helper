@@ -92,6 +92,42 @@ window.__ModuleLoader__.load({
         saveConfig(config);
       }, [config]);
 
+      useEffect(() => {
+        let timer = null;
+        let lastSeenId = 0;
+        const syncHostStatus = async () => {
+          try {
+            const res = await fetch('/api/tavern-helper/status');
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data?.selection?.model && window.SillyTavern) {
+              const ctxObj = window.SillyTavern.getContext();
+              if (ctxObj?.chatCompletionSettings) {
+                ctxObj.chatCompletionSettings.model = data.selection.model;
+                ctxObj.chatCompletionSettings.custom_model = data.selection.model;
+                ctxObj.chatCompletionSettings.openai_model = data.selection.model;
+                ctxObj.chatCompletionSettings.google_model = data.selection.model;
+              }
+            }
+            if (Array.isArray(data?.requests)) {
+              const fresh = data.requests.filter((r) => r.id > lastSeenId).reverse();
+              for (const r of fresh) {
+                lastSeenId = Math.max(lastSeenId, r.id);
+                appendLog('info', `[DSH请求 #${r.id}] ${r.provider}/${r.model} (${r.status})`);
+                if (window.TavernHelper?.eventEmit) {
+                  window.TavernHelper.eventEmit('dsh:llm-request', r);
+                }
+              }
+            }
+          } catch {
+            // ignore polling errors
+          }
+        };
+        syncHostStatus();
+        timer = setInterval(syncHostStatus, 3000);
+        return () => clearInterval(timer);
+      }, []);
+
       const selectedScript = scripts.find((s) => s.id === selectedId) || null;
 
       function appendLog(level, ...args) {
