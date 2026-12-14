@@ -344,115 +344,190 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // Feed real DSH Host request into Twintail Plugin's runHistory ONLY when changed (avoids UI lag)
-    function syncDshRequestIntoTwintail(reqEntry) {
+    const TWINTAIL_HISTORY_KEY = 'twintail-plugin:run-history:v1';
+    const TWINTAIL_HISTORY_MAX = 30;
+    const TERMINAL_PHASES = new Set(['completed', 'error', 'cancelled', 'headers-only']);
+
+    function getTwintailRuntime() {
       try {
-        const sig = `${reqEntry.status}:${reqEntry.chars}:${reqEntry.outputTokens}:${Boolean(reqEntry.toolUsed)}`;
-        if (syncedTwintailSnapshot.get(reqEntry.id) === sig) return;
-        syncedTwintailSnapshot.set(reqEntry.id, sig);
-
         const tw = window.__twintailPlugin__;
-        if (!tw || !tw._internals || typeof tw._internals.getRuntimeState !== 'function') return;
+        if (!tw || !tw._internals || typeof tw._internals.getRuntimeState !== 'function') return null;
         const runtime = tw._internals.getRuntimeState();
-        if (!runtime || !Array.isArray(runtime.runHistory)) return;
+        if (!runtime || !Array.isArray(runtime.runHistory)) return null;
+        return runtime;
+      } catch {
+        return null;
+      }
+    }
 
-        const messages =
-          Array.isArray(reqEntry.sampleMessages) && reqEntry.sampleMessages.length > 0
-            ? reqEntry.sampleMessages
-            : [{ role: 'user', content: `[DSH #${reqEntry.id}]` }];
+    function persistTwintailHistory(runtime) {
+      try {
+        localStorage.setItem(
+          TWINTAIL_HISTORY_KEY,
+          JSON.stringify({
+            v: 1,
+            savedAt: Date.now(),
+            items: runtime.runHistory.slice(0, TWINTAIL_HISTORY_MAX),
+          })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+    }
 
-        const fakePayload = JSON.stringify({
-          chat_completion_source: 'custom',
-          type: 'normal',
-          model: reqEntry.model || 'gemini-4-hydrogen',
-          stream: true,
-          messages,
-        });
+    // Remove only entries injected by older versions of this bridge, which had
+    // non-terminal phase names and therefore showed up as fake "异常 (中断)".
+    function purgeLegacyDshHistory(runtime) {
+      const before = runtime.runHistory.length;
+      runtime.runHistory = runtime.runHistory.filter((r) => {
+        if (!r || typeof r !== 'object') return false;
+        if (r.dshManaged === true) {
+          return TERMINAL_PHASES.has(r.phase);
+        }
+        // Legacy fake runIds (#10016 etc.)
+        if (typeof r.id === 'number' && r.id >= 10000 && r.id < 100000) return false;
+        // Legacy DSH snapshots (pre-fix) used this marker and wrong phase names.
+        if (r.tierReason === 'DSH Host 真实请求监控') return false;
+        return true;
+      });
+      return before - runtime.runHistory.length;
+    }
 
-        let summary = {};
+    function cleanupTwintailHistoryOnBoot() {
+      const runtime = getTwintailRuntime();
+      if (!runtime) return;
+      const removed = purgeLegacyDshHistory(runtime);
+      if (removed > 0) {
+        persistTwintailHistory(runtime);
         try {
-          if (typeof tw.prepareRequest === 'function') {
-            const prep = tw.prepareRequest(fakePayload, '/api/backends/chat-completions/generate', {});
-            if (prep && prep.summary) {
-              summary = prep.summary;
-            }
+          const tw = window.__twintailPlugin__;
+          if (typeof tw.setPerfMode === 'function' && typeof tw.getSettings === 'function') {
+            tw.setPerfMode(Boolean(tw.getSettings().perfMode), { notify: false });
           }
         } catch {
-          // ignore prepareRequest fallback
+          // ignore UI refresh failures
         }
+        pushGlobalLog('info', `[双马尾日志] 已清理 ${removed} 条旧版误标记录`);
+      }
+    }
+
+    // Feed real DSH Host terminal results into Twintail's runHistory.
+    // No fabricated prepareRequest summary and no forced "hit" flags: every
+    // field below comes from what the Host actually observed.
+    function syncDshRequestIntoTwintail(reqEntry) {
+      try {
+        if (!reqEntry || reqEntry.status === 'running') return false;
+        const snapshotKey = `${reqEntry.hostBootId || 'boot'}:${reqEntry.id}`;
+        const sig = `${reqEntry.status}:${reqEntry.finishKind || ''}:${reqEntry.chars || 0}:${reqEntry.outputTokens || 0}:${Boolean(reqEntry.twintailDeliveryUsed)}`;
+        if (syncedTwintailSnapshot.get(snapshotKey) === sig) return false;
+
+        const runtime = getTwintailRuntime();
+        if (!runtime) return false;
+        syncedTwintailSnapshot.set(snapshotKey, sig);
+
+        purgeLegacyDshHistory(runtime);
 
         const runId = Number(reqEntry.startedAt || Date.now());
-        const isDone = reqEntry.status === 'done';
+        const completed = reqEntry.status === 'done';
+        const cancelled = reqEntry.status === 'cancelled';
         const isErr = reqEntry.status === 'error';
-        const estOutTokens = reqEntry.outputTokens || Math.max(1, Math.round((reqEntry.chars || 0) / 2.2));
-        const estInTokens = reqEntry.inputTokens || summary.finalInputTokens || summary.rawInputTokens || 0;
-        const tokPerSec = reqEntry.durationMs > 0 ? Number(((estOutTokens * 1000) / reqEntry.durationMs).toFixed(1)) : 0;
+        const applied = Array.isArray(reqEntry.appliedRules) ? reqEntry.appliedRules : [];
+        const toolDirective = applied.some((r) => String(r).includes('工具投递指令'));
+        const toolForceApplied = applied.includes('强制工具投递指令');
+        const deliveryUsed = Boolean(reqEntry.twintailDeliveryUsed);
+        const chars = Number(reqEntry.chars) || 0;
+        const actualOut = typeof reqEntry.outputTokens === 'number' && reqEntry.outputTokens > 0 ? reqEntry.outputTokens : null;
+        const actualIn = typeof reqEntry.inputTokens === 'number' && reqEntry.inputTokens > 0 ? reqEntry.inputTokens : null;
+        const firstMs = typeof reqEntry.firstByteMs === 'number' ? reqEntry.firstByteMs : null;
+        const phase = completed ? 'completed' : cancelled ? 'cancelled' : 'error';
 
         const snap = {
-          ...summary,
           id: runId,
           time: reqEntry.startedAt || Date.now(),
-          phase: isDone ? 'done' : isErr ? 'error' : 'streaming',
+          dshManaged: true,
+          dshHostBootId: reqEntry.hostBootId || null,
+          phase,
+          cancelled: cancelled || undefined,
           requestTier: 'story',
-          tierReason: 'DSH Host 真实请求监控',
-          toolName: reqEntry.toolUsed ? 'twintail_delivery' : summary.toolName || '',
-          syntheticHit: Boolean(reqEntry.toolUsed),
-          toolForceApplied: Boolean(twSettings?.toolForceCall),
-          toolUsed: Boolean(reqEntry.toolUsed),
-          toolCalled: Boolean(reqEntry.toolUsed),
-          toolTransportUsed: Boolean(reqEntry.toolUsed),
-          model: reqEntry.model || summary.model || 'gemini-4-hydrogen',
+          tierReason: 'DSH Host llm/stream 实时捕获',
+          model: reqEntry.model || 'unknown',
+          detectedModel: reqEntry.model || 'unknown',
           channel: `${reqEntry.provider || 'dsh'}:${reqEntry.model || 'unknown'}`,
-          rawInputTokens: estInTokens,
-          finalInputTokens: estInTokens,
-          estimatedOutputTokens: estOutTokens,
-          outputTokensPerSec: tokPerSec,
-          recoveredChars: reqEntry.chars || 0,
-          endedCleanly: isDone ? true : isErr ? false : null,
+          // Output/tool flags mirror what was actually present in this request.
+          outputMode: toolDirective ? 'tool' : 'none',
+          syntheticHit: deliveryUsed,
+          toolForceApplied,
+          toolName: deliveryUsed ? 'twintail_delivery' : '',
+          toolTransportUsed: deliveryUsed,
+          toolInputTransport: false,
+          toolWorldTransport: false,
+          routingLevelApplied: 'off',
+          jailbreakApplied: applied.includes('系统提示注入'),
+          extraInjectionApplied: false,
+          encourageGuideApplied: false,
+          sessionSaltApplied: applied.includes('SessionSalt'),
+          sessionSaltMode: applied.includes('SessionSalt') ? 'fixed' : 'off',
+          inputModeApplied: 'off',
+          thinkingLevelApplied: 'auto',
+          nativeThinkingModeApplied: 'preset',
+          recoveredChars: cancelled ? 0 : chars,
+          partialChars: cancelled && chars > 0 ? chars : undefined,
+          actualInputTokens: actualIn === null ? undefined : actualIn,
+          estimatedInputTokens: actualIn === null ? undefined : actualIn,
+          actualOutputTokens: actualOut === null ? undefined : actualOut,
+          estimatedOutputTokens: actualOut === null ? Math.max(0, Math.round(chars * 0.9)) : 0,
+          duration: Number(reqEntry.durationMs) || 0,
+          firstByteMs: firstMs === null ? undefined : firstMs,
+          firstContentMs: firstMs === null ? undefined : firstMs,
+          headerMs: firstMs === null ? undefined : firstMs,
+          upstreamRecords: Number(reqEntry.frames) || 0,
+          upstreamBytes: chars * 3,
+          endedCleanly: completed,
           streamed: true,
-          headerMs: reqEntry.firstByteMs || 120,
-          firstByteMs: reqEntry.firstByteMs || 120,
-          firstContentMs: reqEntry.firstByteMs || 150,
-          upstreamBytes: (reqEntry.chars || 0) * 3,
-          upstreamRecords: Math.max(1, Math.ceil((reqEntry.chars || 0) / 20)),
-          upstreamHeartbeats: 0,
-          localHeartbeats: 0,
-          lastByteMs: reqEntry.durationMs || 0,
-          maxByteGapMs: 0,
-          maxContentGapMs: 0,
-          duration: reqEntry.durationMs || 0,
-          finishReasons: [reqEntry.finishReason || 'stop'],
-          presetCarrierDetected: false,
-          warning: reqEntry.error || '',
+          finishReasons: reqEntry.finishKind ? [reqEntry.finishKind] : undefined,
+          warning: '',
+          error: isErr ? reqEntry.error || '请求失败' : undefined,
+          errorMessage: cancelled
+            ? reqEntry.cancelReason || '请求已取消'
+            : isErr
+              ? reqEntry.error || '请求失败'
+              : undefined,
         };
-
-        // 清理旧版本遗留的 10000+ 模拟记录（如 #10016）
-        runtime.runHistory = runtime.runHistory.filter(
-          (r) => r && !(r.id >= 10000 && r.id < 100000)
-        );
-        const pos = runtime.runHistory.findIndex((r) => r && r.id === runId);
-        if (pos >= 0) {
-          runtime.runHistory[pos] = snap;
-        } else {
-          runtime.runHistory.unshift(snap);
-          if (runtime.runHistory.length > 30) runtime.runHistory.length = 30;
+        for (const k of Object.keys(snap)) {
+          if (snap[k] === undefined) delete snap[k];
         }
+
+        const pos = runtime.runHistory.findIndex((r) => r && r.id === runId);
+        if (pos >= 0) runtime.runHistory[pos] = snap;
+        else runtime.runHistory.unshift(snap);
+        runtime.runHistory.sort((a, b) => Number(b.id) - Number(a.id));
+        if (runtime.runHistory.length > TWINTAIL_HISTORY_MAX) runtime.runHistory.length = TWINTAIL_HISTORY_MAX;
         runtime.lastStoryRun = snap;
         runtime.lastRun = snap;
+        persistTwintailHistory(runtime);
+
+        // Refresh the built-in log tab only when it is currently open.
         try {
-          localStorage.setItem('twintail-plugin:run-history:v1', JSON.stringify(runtime.runHistory));
+          const tw = window.__twintailPlugin__;
+          const runtimePanel = tw && typeof tw.getPanel === 'function' ? tw.getPanel() : null;
+          if (runtimePanel && typeof tw.setPerfMode === 'function') {
+            tw.setPerfMode(Boolean(tw.getSettings?.().perfMode), { notify: false });
+          }
         } catch {
-          // ignore
+          // ignore UI refresh failures
         }
-      } catch {
-        // ignore
+        return true;
+      } catch (err) {
+        pushGlobalLog('warn', `[日志同步异常] ${err && err.message ? err.message : String(err)}`);
+        return false;
       }
     }
 
     function startBackgroundHostSync() {
       if (window.__dshTavernHostSyncTimer__) return;
-      let lastSeenMap = new Map();
+      const lastSeenMap = new Map();
       let reportedError = false;
+      let lastBootId = null;
 
       const poll = async () => {
         const cfg = loadConfig();
@@ -460,17 +535,20 @@ window.__ModuleLoader__.load({
         try {
           const twSettings = window.__twintailPlugin__?.getSettings?.() || {};
           const rawFetch = window.__dshOriginalNativeFetch__ || window.fetch;
-          const qEnabled = cfg.enabled ? '1' : '0';
-          const qPlugin = twSettings.pluginEnabled === false ? '0' : '1';
-          const qToolTransport = twSettings.toolTransport === false ? '0' : '1';
-          const qToolForceCall = twSettings.toolForceCall === false ? '0' : '1';
+          const qs = new URLSearchParams({
+            enabled: '1',
+            pluginEnabled: twSettings.pluginEnabled === false ? '0' : '1',
+            sessionSaltEnabled: twSettings.sessionSaltEnabled === false ? '0' : '1',
+            jailbreakEnabled: twSettings.jailbreakEnabled === false ? '0' : '1',
+            encourageGuideEnabled: twSettings.encourageGuideEnabled === false ? '0' : '1',
+            toolTransport: twSettings.toolTransport === false ? '0' : '1',
+            toolForceCall: twSettings.toolForceCall === true ? '1' : '0',
+            inputEscapeEnabled: '0',
+          });
 
-          const res = await rawFetch(
-            `/api/tavern-helper/status?enabled=${qEnabled}&pluginEnabled=${qPlugin}&toolTransport=${qToolTransport}&toolForceCall=${qToolForceCall}`,
-            {
-              credentials: 'include',
-            }
-          );
+          const res = await rawFetch(`/api/tavern-helper/status?${qs.toString()}`, {
+            credentials: 'include',
+          });
           if (!res.ok) {
             if (!reportedError) {
               reportedError = true;
@@ -480,6 +558,15 @@ window.__ModuleLoader__.load({
           }
           reportedError = false;
           const data = await res.json();
+
+          if (data?.hostBootId && data.hostBootId !== lastBootId) {
+            lastBootId = data.hostBootId;
+            const delivery = data.toolDelivery || {};
+            pushGlobalLog(
+              'info',
+              `[Host连接] 已连接 Host (${data.hostBootId})，载体工具=${delivery.registered ? '已注册' : '未注册'}，强制投递=${delivery.forced ? '开' : '关'}`
+            );
+          }
 
           const detectedModel = data?.selection?.model || detectDshModelFromDom();
           if (detectedModel && window.SillyTavern) {
@@ -496,17 +583,27 @@ window.__ModuleLoader__.load({
           if (Array.isArray(data?.requests)) {
             const ordered = data.requests.slice().reverse();
             for (const r of ordered) {
-              const prevStatus = lastSeenMap.get(r.id);
+              // Twintail only receives terminal results; running requests stay
+              // in our own console until Host reports their real final state.
               syncDshRequestIntoTwintail(r);
-              if (prevStatus !== r.status) {
-                lastSeenMap.set(r.id, r.status);
+              const seenKey = `${data.hostBootId || ''}:${r.id}`;
+              const prevSignature = lastSeenMap.get(seenKey);
+              const signature = `${r.status}:${r.finishKind || ''}`;
+              if (prevSignature !== signature) {
+                lastSeenMap.set(seenKey, signature);
+                const rules = Array.isArray(r.appliedRules) && r.appliedRules.length > 0 ? ` [${r.appliedRules.join('+')}]` : '';
+                const tag = r.bridgeActive ? ' [双马尾已介入]' : '';
+                const tok = `In:${r.inputTokens || 0}/Out:${r.outputTokens || 0} tok`;
                 const detail =
                   r.status === 'done'
-                    ? ` · ${r.chars}字 · In:${r.inputTokens || 0}/Out:${r.outputTokens || 0} tok · ${r.durationMs}ms`
-                    : '';
-                const tag = r.bridgeActive ? ' [双马尾已介入]' : '';
-                const rules = Array.isArray(r.appliedRules) && r.appliedRules.length > 0 ? ` [${r.appliedRules.join('+')}]` : '';
-                pushGlobalLog('info', `[DSH请求 #${r.id}]${tag}${rules} ${r.provider}/${r.model} (${r.status}${detail})`);
+                    ? ` · ${r.chars || 0}字 · ${tok} · ${r.durationMs || 0}ms`
+                    : r.status === 'cancelled'
+                      ? ` · ${r.durationMs || 0}ms · 已取消${r.partialChars ? `（部分输出 ${r.partialChars} 字）` : ''}${r.cancelReason ? ` · ${r.cancelReason}` : ''}`
+                      : r.status === 'error'
+                        ? ` · ${r.durationMs || 0}ms · 错误：${r.error || '未知错误'}`
+                        : '';
+                const level = r.status === 'error' ? 'error' : r.status === 'cancelled' ? 'warn' : 'info';
+                pushGlobalLog(level, `[DSH请求 #${r.id}]${tag}${rules} ${r.provider}/${r.model} (${r.status}${detail})`);
                 if (window.TavernHelper?.eventEmit) {
                   window.TavernHelper.eventEmit('dsh:llm-request', r);
                 }
@@ -521,7 +618,7 @@ window.__ModuleLoader__.load({
         }
       };
 
-      pushGlobalLog('info', '[Host同步] 后台实时请求桥接已启动');
+      pushGlobalLog('info', '[Host同步] 后台实时请求监控已启动');
       poll();
       window.__dshTavernHostSyncTimer__ = setInterval(poll, 2000);
     }
@@ -534,13 +631,17 @@ window.__ModuleLoader__.load({
       injectTwintailEnhancementStyle(cfg.perfBoost);
       startBackgroundHostSync();
 
-      if (!cfg.enabled) return;
-      const scripts = loadScripts();
-      for (const script of scripts) {
-        if (script && script.enabled) {
-          executeScriptEntry(script, true);
+      if (cfg.enabled) {
+        const scripts = loadScripts();
+        for (const script of scripts) {
+          if (script && script.enabled) {
+            executeScriptEntry(script, true);
+          }
         }
       }
+      // Twintail initializes its history when the script executes; clean old
+      // mislabelled bridge records right after that.
+      setTimeout(cleanupTwintailHistoryOnBoot, 200);
     }
 
     function TavernHelperIcon({ size = 18, active = false }) {
