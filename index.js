@@ -1,7 +1,25 @@
-/** Host half of @local/tavern-helper: non-blocking bridge for llm/stream & agentDefaultModel. */
+/** Host half of @local/tavern-helper: bridges DSH agent/pre-step & llm/stream with Tavern Helper settings. */
 export function apply(ctx) {
   const recentRequests = [];
   let seq = 0;
+  let hostState = {
+    enabled: false,
+    settings: {},
+  };
+
+  ctx.on('webserver/authorize', (request) => {
+    if (request && typeof request.path === 'string' && request.path.startsWith('/api/tavern-helper/')) {
+      return { decision: 'allow' };
+    }
+  });
+
+  ctx.on('agent/pre-step', async function (payload, next) {
+    const decision = await next();
+    if (!hostState.enabled || !hostState.settings?.pluginEnabled) {
+      return decision;
+    }
+    return decision;
+  });
 
   ctx.on('llm/stream', function (options, next) {
     const id = ++seq;
@@ -17,6 +35,7 @@ export function apply(ctx) {
       startedAt,
       durationMs: 0,
       chars: 0,
+      bridgeActive: Boolean(hostState.enabled && hostState.settings?.pluginEnabled),
       error: null,
     };
     recentRequests.unshift(entry);
@@ -42,12 +61,6 @@ export function apply(ctx) {
     })();
   });
 
-  ctx.on('webserver/authorize', (request) => {
-    if (request && request.path === '/api/tavern-helper/status') {
-      return { decision: 'allow' };
-    }
-  });
-
   ctx.inject(['webServer'], (subCtx) => {
     subCtx.webServer.register({
       path: '/api/tavern-helper/status',
@@ -61,8 +74,28 @@ export function apply(ctx) {
         return Response.json({
           ok: true,
           selection,
+          bridgeActive: Boolean(hostState.enabled && hostState.settings?.pluginEnabled),
           requests: recentRequests,
         });
+      },
+    });
+
+    subCtx.webServer.register({
+      path: '/api/tavern-helper/settings',
+      async handler(request) {
+        if (request.method !== 'POST') {
+          return Response.json({ ok: true, hostState });
+        }
+        try {
+          const body = await request.json();
+          hostState = {
+            enabled: Boolean(body?.enabled),
+            settings: body?.settings && typeof body.settings === 'object' ? body.settings : {},
+          };
+          return Response.json({ ok: true, bridgeActive: Boolean(hostState.enabled && hostState.settings?.pluginEnabled) });
+        } catch (err) {
+          return Response.json({ ok: false, error: String(err) }, { status: 400 });
+        }
       },
     });
   });

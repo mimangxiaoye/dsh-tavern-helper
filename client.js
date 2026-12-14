@@ -100,6 +100,14 @@ window.__ModuleLoader__.load({
         let lastSeenId = 0;
         const syncHostStatus = async () => {
           try {
+            const twSettings = window.__twintailPlugin__?.getSettings?.() || {};
+            fetch('/api/tavern-helper/settings', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: config.enabled, settings: twSettings }),
+            }).catch(() => {});
+
             const res = await fetch('/api/tavern-helper/status', { credentials: 'include' });
             if (!res.ok) return;
             const data = await res.json();
@@ -117,7 +125,8 @@ window.__ModuleLoader__.load({
               for (const r of fresh) {
                 lastSeenId = Math.max(lastSeenId, r.id);
                 const detail = r.status === 'done' ? ` · ${r.chars}字 · ${r.durationMs}ms` : '';
-                appendLog('info', `[DSH请求 #${r.id}] ${r.provider}/${r.model} (${r.status}${detail})`);
+                const tag = r.bridgeActive ? ' [双马尾桥接]' : '';
+                appendLog('info', `[DSH请求 #${r.id}]${tag} ${r.provider}/${r.model} (${r.status}${detail})`);
                 if (window.TavernHelper?.eventEmit) {
                   window.TavernHelper.eventEmit('dsh:llm-request', r);
                 }
