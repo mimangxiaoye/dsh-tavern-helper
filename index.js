@@ -84,6 +84,8 @@ export function apply(ctx) {
             entry.chars += chunk.text.length;
           } else if (chunk && chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
             entry.reasoningChars += chunk.text.length;
+          } else if (chunk && chunk.type === 'tool-call-delta' && typeof chunk.argumentsDelta === 'string') {
+            entry.chars += chunk.argumentsDelta.length;
           } else if (chunk && chunk.type === 'usage' && chunk.usage) {
             entry.inputTokens = chunk.usage.inputTokens || entry.inputTokens;
             entry.outputTokens = chunk.usage.outputTokens || entry.outputTokens;
