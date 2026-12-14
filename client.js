@@ -11,7 +11,53 @@ window.__ModuleLoader__.load({
 
     const globalLogBuffer = window.__dshTavernLogs__ || (window.__dshTavernLogs__ = []);
     const logSubscribers = new Set();
-    const syncedTwintailReqIds = window.__dshTwintailSyncedIds__ || (window.__dshTwintailSyncedIds__ = new Set());
+    const syncedTwintailSnapshot = window.__dshTwintailSyncedSnap__ || (window.__dshTwintailSyncedSnap__ = new Map());
+
+    function injectTwintailEnhancementStyle(perfBoostEnabled = true) {
+      const styleId = 'dsh-twintail-perf-copy-style';
+      let el = document.getElementById(styleId);
+      if (!el) {
+        el = document.createElement('style');
+        el.id = styleId;
+        document.head.appendChild(el);
+      }
+      const perfCss = perfBoostEnabled
+        ? `
+        #twintail-console-panel,
+        #twintail-console-panel *,
+        #twintail-floating-fab,
+        #twintail-floating-fab-menu {
+          backdrop-filter: none !important;
+          -webkit-backdrop-filter: none !important;
+          transition: none !important;
+          animation: none !important;
+        }
+        #twintail-console-panel {
+          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35) !important;
+          will-change: auto !important;
+        }
+        #twintail-floating-fab {
+          box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
+        }
+        `
+        : '';
+
+      el.textContent = `
+        /* 允许直接选中并复制双马尾日志内容 */
+        #twintail-console-panel,
+        #twintail-console-panel * {
+          user-select: text !important;
+          -webkit-user-select: text !important;
+        }
+        #twintail-console-panel button,
+        #twintail-console-panel input,
+        #twintail-console-panel select {
+          user-select: none !important;
+          -webkit-user-select: none !important;
+        }
+        ${perfCss}
+      `;
+    }
 
     function pushGlobalLog(level, ...args) {
       const text = args
@@ -72,14 +118,15 @@ window.__ModuleLoader__.load({
     function loadConfig() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY_CONFIG);
-        if (!raw) return { repoUrl: DEFAULT_REPO_URL, enabled: true };
+        if (!raw) return { repoUrl: DEFAULT_REPO_URL, enabled: true, perfBoost: true };
         const parsed = JSON.parse(raw);
         return {
           repoUrl: parsed.repoUrl || DEFAULT_REPO_URL,
           enabled: parsed.enabled !== undefined ? Boolean(parsed.enabled) : true,
+          perfBoost: parsed.perfBoost !== undefined ? Boolean(parsed.perfBoost) : true,
         };
       } catch {
-        return { repoUrl: DEFAULT_REPO_URL, enabled: true };
+        return { repoUrl: DEFAULT_REPO_URL, enabled: true, perfBoost: true };
       }
     }
 
@@ -254,6 +301,17 @@ window.__ModuleLoader__.load({
             toastrShim
           );
           const reportDiagnostics = () => {
+            const cfgNow = loadConfig();
+            injectTwintailEnhancementStyle(cfgNow.perfBoost);
+            if (cfgNow.perfBoost && window.__twintailPlugin__?.setPerfMode) {
+              try {
+                if (!window.__twintailPlugin__.getSettings?.()?.perfMode) {
+                  window.__twintailPlugin__.setPerfMode(true, { notify: false });
+                }
+              } catch {
+                // ignore
+              }
+            }
             const fetchHooked = Boolean(
               window.fetch?.__twintailFetchWrapper__ ||
                 (window.__dshOriginalNativeFetch__ && window.fetch !== window.__dshOriginalNativeFetch__)
@@ -262,7 +320,7 @@ window.__ModuleLoader__.load({
             const hasTwintail = Boolean(window.__twintailPlugin__ || document.getElementById('twintail-floating-fab'));
             pushGlobalLog(
               'info',
-              `[运行诊断] fetch接管=${fetchHooked ? '是' : '否'} | 事件监听=${eventCount} | 双马尾实例=${hasTwintail ? '已挂载' : '未检测到'}`
+              `[运行诊断] fetch接管=${fetchHooked ? '是' : '否'} | 事件监听=${eventCount} | 双马尾实例=${hasTwintail ? '已挂载' : '未检测到'} | 流畅优化=${cfgNow.perfBoost ? '开启' : '关闭'}`
             );
           };
           if (result && typeof result.then === 'function') {
@@ -286,9 +344,13 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // Feed real DSH Host request into Twintail Plugin's runHistory so Twintail's "日志" tab displays live cards
+    // Feed real DSH Host request into Twintail Plugin's runHistory ONLY when changed (avoids UI lag)
     function syncDshRequestIntoTwintail(reqEntry) {
       try {
+        const sig = `${reqEntry.status}:${reqEntry.chars}:${reqEntry.outputTokens}`;
+        if (syncedTwintailSnapshot.get(reqEntry.id) === sig) return;
+        syncedTwintailSnapshot.set(reqEntry.id, sig);
+
         const tw = window.__twintailPlugin__;
         if (!tw || !tw._internals || typeof tw._internals.getRuntimeState !== 'function') return;
         const runtime = tw._internals.getRuntimeState();
@@ -364,14 +426,6 @@ window.__ModuleLoader__.load({
         runtime.lastRun = snap;
         try {
           localStorage.setItem('twintail-plugin:run-history:v1', JSON.stringify(runtime.runHistory));
-        } catch {
-          // ignore
-        }
-        try {
-          if (typeof tw.getSettings === 'function' && typeof tw.setPerfMode === 'function') {
-            const curPerf = Boolean(tw.getSettings().perfMode);
-            tw.setPerfMode(curPerf, { notify: false });
-          }
         } catch {
           // ignore
         }
@@ -455,9 +509,10 @@ window.__ModuleLoader__.load({
       if (window.__dshTavernAutoBooted__) return;
       window.__dshTavernAutoBooted__ = true;
       ensureGlobalShims();
+      const cfg = loadConfig();
+      injectTwintailEnhancementStyle(cfg.perfBoost);
       startBackgroundHostSync();
 
-      const cfg = loadConfig();
       if (!cfg.enabled) return;
       const scripts = loadScripts();
       for (const script of scripts) {
@@ -685,6 +740,31 @@ window.__ModuleLoader__.load({
                 },
               },
               config.enabled ? '总开关：已开启' : '总开关：已关闭'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: {
+                  ...btnStyle(config.perfBoost),
+                  background: config.perfBoost ? '#0284c7' : 'transparent',
+                },
+                onClick: () => {
+                  const next = !config.perfBoost;
+                  const nextCfg = { ...config, perfBoost: next };
+                  setConfig(nextCfg);
+                  saveConfig(nextCfg);
+                  injectTwintailEnhancementStyle(next);
+                  try {
+                    window.__twintailPlugin__?.setPerfMode?.(next, { notify: false });
+                  } catch {
+                    // ignore
+                  }
+                  pushGlobalLog('info', next ? '已开启悬浮窗流畅优化（禁用毛玻璃与动画）' : '已关闭悬浮窗流畅优化');
+                },
+                title: '关闭毛玻璃模糊与重动画，解决悬浮窗卡顿并允许复制双马尾日志',
+              },
+              config.perfBoost ? '流畅优化：开' : '流畅优化：关'
             ),
             h(
               'button',
@@ -994,13 +1074,48 @@ window.__ModuleLoader__.load({
                 },
                 h('span', null, '运行日志 (实时同步 DSH 请求与双马尾状态)'),
                 h(
-                  'button',
-                  {
-                    type: 'button',
-                    style: { ...btnStyle(false), padding: '2px 8px' },
-                    onClick: clearGlobalLogs,
-                  },
-                  '清空'
+                  'div',
+                  { style: { display: 'flex', gap: '6px' } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      style: { ...btnStyle(false), padding: '2px 8px' },
+                      onClick: () => {
+                        const text = logs.map((l) => `[${l.time}] ${l.text}`).join('\n');
+                        navigator.clipboard?.writeText(text).then(
+                          () => pushGlobalLog('info', '已复制全部运行日志到剪贴板'),
+                          () => {}
+                        );
+                      },
+                    },
+                    '复制日志'
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      style: { ...btnStyle(false), padding: '2px 8px' },
+                      onClick: () => {
+                        const hist = window.__twintailPlugin__?.getRunHistory?.() || [];
+                        const text = JSON.stringify(hist, null, 2);
+                        navigator.clipboard?.writeText(text).then(
+                          () => pushGlobalLog('info', `已复制双马尾请求日志 (${hist.length} 条) 到剪贴板`),
+                          () => {}
+                        );
+                      },
+                    },
+                    '复制双马尾日志'
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      style: { ...btnStyle(false), padding: '2px 8px' },
+                      onClick: clearGlobalLogs,
+                    },
+                    '清空'
+                  )
                 )
               ),
               h(
