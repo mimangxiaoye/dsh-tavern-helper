@@ -1,0 +1,4 @@
+{
+  "title": "Tavern Helper",
+  "description": "Adds a Tavern Helper panel below Code Review in the DSH sidebar to import, manage, and run JS-Slash-Runner scripts."
+}

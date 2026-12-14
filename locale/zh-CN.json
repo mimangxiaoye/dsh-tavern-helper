@@ -1,0 +1,4 @@
+{
+  "title": "酒馆助手",
+  "description": "在 DSH 侧边栏（代码评审下方）添加酒馆助手面板，支持导入、管理并运行 JS-Slash-Runner 脚本。"
+}

@@ -1,0 +1,746 @@
+window.__ModuleLoader__.load({
+  id: '@local/tavern-helper',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState, useEffect, useRef } = React;
+
+    const STORAGE_KEY_SCRIPTS = 'dsh-tavern-helper:scripts:v1';
+    const STORAGE_KEY_CONFIG = 'dsh-tavern-helper:config:v1';
+    const DEFAULT_REPO_URL = 'https://github.com/N0VI028/JS-Slash-Runner.git';
+
+    function loadScripts() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY_SCRIPTS);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function saveScripts(scripts) {
+      try {
+        localStorage.setItem(STORAGE_KEY_SCRIPTS, JSON.stringify(scripts));
+      } catch {
+        // ignore quota errors
+      }
+    }
+
+    function loadConfig() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY_CONFIG);
+        if (!raw) return { repoUrl: DEFAULT_REPO_URL };
+        const parsed = JSON.parse(raw);
+        return { repoUrl: parsed.repoUrl || DEFAULT_REPO_URL };
+      } catch {
+        return { repoUrl: DEFAULT_REPO_URL };
+      }
+    }
+
+    function saveConfig(cfg) {
+      try {
+        localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(cfg));
+      } catch {
+        // ignore
+      }
+    }
+
+    function TavernHelperIcon({ size = 18, active = false }) {
+      return h(
+        'svg',
+        {
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: active ? 2.1 : 1.8,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+          style: { display: 'block', flexShrink: 0 },
+        },
+        h('path', { d: 'M5 7h14' }),
+        h('path', { d: 'M7 7v10a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V7' }),
+        h('path', { d: 'M9.5 4h5v3h-5z' }),
+        h('path', { d: 'M10 12l2 2-2 2' }),
+        h('path', { d: 'M13.5 16H15' })
+      );
+    }
+
+    function TavernHelperPanel() {
+      const [scripts, setScripts] = useState(loadScripts);
+      const [selectedId, setSelectedId] = useState(() => {
+        const initial = loadScripts();
+        return initial.length > 0 ? initial[0].id : null;
+      });
+      const [config, setConfig] = useState(loadConfig);
+      const [logs, setLogs] = useState([]);
+      const [variables, setVariables] = useState({});
+      const [showNewModal, setShowNewModal] = useState(false);
+      const [newName, setNewName] = useState('');
+      const [newCode, setNewCode] = useState('// 酒馆助手示例脚本\nconsole.log("Tavern Helper Ready!", TavernHelper.getVersion());\n');
+      const fileInputRef = useRef(null);
+
+      useEffect(() => {
+        saveScripts(scripts);
+      }, [scripts]);
+
+      useEffect(() => {
+        saveConfig(config);
+      }, [config]);
+
+      const selectedScript = scripts.find((s) => s.id === selectedId) || null;
+
+      function appendLog(level, ...args) {
+        const text = args
+          .map((item) => {
+            if (typeof item === 'string') return item;
+            try {
+              return JSON.stringify(item, null, 2);
+            } catch {
+              return String(item);
+            }
+          })
+          .join(' ');
+        const time = new Date().toLocaleTimeString();
+        setLogs((prev) => [...prev.slice(-199), { id: `${Date.now()}-${Math.random()}`, time, level, text }]);
+      }
+
+      function handleImportFiles(event) {
+        const files = Array.from(event.target.files || []);
+        if (files.length === 0) return;
+
+        files.forEach((file) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const content = String(reader.result || '');
+            const id = `script-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            const entry = {
+              id,
+              name: file.name,
+              enabled: true,
+              code: content,
+              updatedAt: new Date().toISOString(),
+            };
+            setScripts((prev) => [entry, ...prev]);
+            setSelectedId(id);
+            appendLog('info', `已导入脚本: ${file.name} (${content.length} 字符)`);
+          };
+          reader.readAsText(file, 'utf-8');
+        });
+        event.target.value = '';
+      }
+
+      function handleCreateScript() {
+        const trimmed = newName.trim() || `untitled-${scripts.length + 1}.js`;
+        const id = `script-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const entry = {
+          id,
+          name: trimmed,
+          enabled: true,
+          code: newCode,
+          updatedAt: new Date().toISOString(),
+        };
+        setScripts((prev) => [entry, ...prev]);
+        setSelectedId(id);
+        setShowNewModal(false);
+        setNewName('');
+        appendLog('info', `已新建脚本: ${trimmed}`);
+      }
+
+      function handleToggleScript(id) {
+        setScripts((prev) =>
+          prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled, updatedAt: new Date().toISOString() } : s))
+        );
+      }
+
+      function handleDeleteScript(id) {
+        setScripts((prev) => {
+          const next = prev.filter((s) => s.id !== id);
+          if (selectedId === id) {
+            setSelectedId(next.length > 0 ? next[0].id : null);
+          }
+          return next;
+        });
+        appendLog('warn', '已删除脚本');
+      }
+
+      function handleUpdateCode(code) {
+        if (!selectedScript) return;
+        setScripts((prev) =>
+          prev.map((s) => (s.id === selectedScript.id ? { ...s, code, updatedAt: new Date().toISOString() } : s))
+        );
+      }
+
+      function handleRunScript(script) {
+        if (!script) return;
+        appendLog('info', `▶ 开始运行: ${script.name}`);
+
+        const sandboxConsole = {
+          log: (...args) => appendLog('log', ...args),
+          info: (...args) => appendLog('info', ...args),
+          warn: (...args) => appendLog('warn', ...args),
+          error: (...args) => appendLog('error', ...args),
+        };
+
+        const tavernHelperShim = {
+          getVersion: () => 'dsh-shim-1.0.0',
+          getRepoUrl: () => config.repoUrl,
+          getVariables: () => ({ ...variables }),
+          setVariables: (patch) => {
+            setVariables((prev) => ({ ...prev, ...(patch || {}) }));
+            appendLog('info', '[TavernHelper.setVariables]', patch);
+          },
+          triggerSlash: async (cmd) => {
+            appendLog('info', '[triggerSlash]', cmd);
+            return { ok: true, command: cmd };
+          },
+        };
+
+        const toastrShim = {
+          info: (msg) => appendLog('info', `[toastr.info] ${msg}`),
+          success: (msg) => appendLog('info', `[toastr.success] ${msg}`),
+          warning: (msg) => appendLog('warn', `[toastr.warning] ${msg}`),
+          error: (msg) => appendLog('error', `[toastr.error] ${msg}`),
+        };
+
+        try {
+          const fn = new Function(
+            'console',
+            'TavernHelper',
+            'triggerSlash',
+            'getVariables',
+            'setVariables',
+            'toastr',
+            `"use strict";\n${script.code}`
+          );
+          const result = fn(
+            sandboxConsole,
+            tavernHelperShim,
+            tavernHelperShim.triggerSlash,
+            tavernHelperShim.getVariables,
+            tavernHelperShim.setVariables,
+            toastrShim
+          );
+          if (result && typeof result.then === 'function') {
+            result
+              .then((val) => {
+                if (val !== undefined) appendLog('info', '异步返回值:', val);
+                appendLog('info', `✔ 运行完成: ${script.name}`);
+              })
+              .catch((err) => {
+                appendLog('error', `✖ 异步执行异常: ${err && err.message ? err.message : String(err)}`);
+              });
+          } else {
+            if (result !== undefined) appendLog('info', '返回值:', result);
+            appendLog('info', `✔ 运行完成: ${script.name}`);
+          }
+        } catch (err) {
+          appendLog('error', `✖ 执行异常: ${err && err.message ? err.message : String(err)}`);
+        }
+      }
+
+      const cardStyle = {
+        border: '1px solid var(--border-color, rgba(148, 163, 184, 0.25))',
+        borderRadius: '10px',
+        background: 'var(--bg-secondary, rgba(15, 23, 42, 0.04))',
+      };
+
+      const btnStyle = (primary = false) => ({
+        padding: '6px 12px',
+        borderRadius: '7px',
+        border: primary ? 'none' : '1px solid var(--border-color, rgba(148, 163, 184, 0.35))',
+        background: primary ? 'var(--accent-color, #2563eb)' : 'transparent',
+        color: primary ? '#ffffff' : 'inherit',
+        cursor: 'pointer',
+        fontSize: '12px',
+        fontWeight: 500,
+      });
+
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            padding: '16px 20px',
+            gap: '14px',
+            boxSizing: 'border-box',
+            overflow: 'hidden',
+          },
+        },
+        // Header
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+            h(TavernHelperIcon, { size: 22, active: true }),
+            h(
+              'div',
+              null,
+              h('div', { style: { fontSize: '16px', fontWeight: 600 } }, '酒馆助手 (JS-Slash-Runner)'),
+              h(
+                'div',
+                { style: { fontSize: '12px', opacity: 0.7 } },
+                '导入、管理并调试酒馆助手脚本（支持 .js / .ts / .mjs / .json）'
+              )
+            )
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('input', {
+              ref: fileInputRef,
+              type: 'file',
+              accept: '.js,.ts,.mjs,.json',
+              multiple: true,
+              style: { display: 'none' },
+              onChange: handleImportFiles,
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: btnStyle(true),
+                onClick: () => fileInputRef.current && fileInputRef.current.click(),
+              },
+              '导入脚本'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: btnStyle(false),
+                onClick: () => setShowNewModal(true),
+              },
+              '新建脚本'
+            )
+          )
+        ),
+
+        // Repo bar
+        h(
+          'div',
+          {
+            style: {
+              ...cardStyle,
+              padding: '10px 12px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              fontSize: '12px',
+            },
+          },
+          h('span', { style: { opacity: 0.75, whiteSpace: 'nowrap' } }, '仓库地址:'),
+          h('input', {
+            type: 'text',
+            value: config.repoUrl,
+            onChange: (e) => setConfig({ ...config, repoUrl: e.target.value }),
+            style: {
+              flex: 1,
+              minWidth: 0,
+              padding: '5px 8px',
+              borderRadius: '6px',
+              border: '1px solid var(--border-color, rgba(148, 163, 184, 0.3))',
+              background: 'transparent',
+              color: 'inherit',
+              fontSize: '12px',
+            },
+          }),
+          h(
+            'button',
+            {
+              type: 'button',
+              style: btnStyle(false),
+              onClick: () => setConfig({ repoUrl: DEFAULT_REPO_URL }),
+            },
+            '重置默认'
+          )
+        ),
+
+        // Main split area
+        h(
+          'div',
+          {
+            style: {
+              display: 'grid',
+              gridTemplateColumns: '260px 1fr',
+              gap: '14px',
+              flex: 1,
+              minHeight: 0,
+            },
+          },
+          // Left: script list
+          h(
+            'div',
+            {
+              style: {
+                ...cardStyle,
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+              },
+            },
+            h(
+              'div',
+              {
+                style: {
+                  padding: '10px 12px',
+                  borderBottom: '1px solid var(--border-color, rgba(148, 163, 184, 0.2))',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                },
+              },
+              `已导入脚本 (${scripts.length})`
+            ),
+            h(
+              'div',
+              { style: { flex: 1, overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+              scripts.length === 0
+                ? h(
+                    'div',
+                    { style: { padding: '20px 10px', textAlign: 'center', fontSize: '12px', opacity: 0.65 } },
+                    '暂无脚本，点击右上角“导入脚本”或“新建脚本”。'
+                  )
+                : scripts.map((s) =>
+                    h(
+                      'div',
+                      {
+                        key: s.id,
+                        onClick: () => setSelectedId(s.id),
+                        style: {
+                          padding: '8px 10px',
+                          borderRadius: '7px',
+                          cursor: 'pointer',
+                          border:
+                            s.id === selectedId
+                              ? '1px solid var(--accent-color, #2563eb)'
+                              : '1px solid transparent',
+                          background:
+                            s.id === selectedId ? 'rgba(37, 99, 235, 0.12)' : 'transparent',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '6px',
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: { minWidth: 0, flex: 1 } },
+                        h(
+                          'div',
+                          {
+                            style: {
+                              fontSize: '12px',
+                              fontWeight: 500,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              opacity: s.enabled ? 1 : 0.5,
+                            },
+                          },
+                          s.name
+                        )
+                      ),
+                      h(
+                        'input',
+                        {
+                          type: 'checkbox',
+                          checked: s.enabled,
+                          onChange: (e) => {
+                            e.stopPropagation();
+                            handleToggleScript(s.id);
+                          },
+                          title: s.enabled ? '已启用' : '已禁用',
+                        }
+                      )
+                    )
+                  )
+            )
+          ),
+
+          // Right: editor + console
+          h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '10px',
+                minHeight: 0,
+              },
+            },
+            h(
+              'div',
+              {
+                style: {
+                  ...cardStyle,
+                  flex: 1,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'hidden',
+                  minHeight: 0,
+                },
+              },
+              h(
+                'div',
+                {
+                  style: {
+                    padding: '8px 12px',
+                    borderBottom: '1px solid var(--border-color, rgba(148, 163, 184, 0.2))',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                  },
+                },
+                h(
+                  'span',
+                  { style: { fontSize: '12px', fontWeight: 600 } },
+                  selectedScript ? selectedScript.name : '未选择脚本'
+                ),
+                selectedScript &&
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: '8px' } },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        style: btnStyle(true),
+                        onClick: () => handleRunScript(selectedScript),
+                      },
+                      '运行脚本'
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        style: btnStyle(false),
+                        onClick: () => handleDeleteScript(selectedScript.id),
+                      },
+                      '删除'
+                    )
+                  )
+              ),
+              selectedScript
+                ? h('textarea', {
+                    value: selectedScript.code,
+                    onChange: (e) => handleUpdateCode(e.target.value),
+                    spellCheck: false,
+                    style: {
+                      flex: 1,
+                      width: '100%',
+                      padding: '12px',
+                      border: 'none',
+                      outline: 'none',
+                      resize: 'none',
+                      background: 'transparent',
+                      color: 'inherit',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                      fontSize: '12px',
+                      lineHeight: 1.5,
+                      boxSizing: 'border-box',
+                    },
+                  })
+                : h(
+                    'div',
+                    { style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', opacity: 0.6 } },
+                    '请从左侧选择一个脚本，或导入新脚本。'
+                  )
+            ),
+
+            // Console output
+            h(
+              'div',
+              {
+                style: {
+                  ...cardStyle,
+                  height: '160px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'hidden',
+                },
+              },
+              h(
+                'div',
+                {
+                  style: {
+                    padding: '6px 12px',
+                    borderBottom: '1px solid var(--border-color, rgba(148, 163, 184, 0.2))',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                  },
+                },
+                h('span', null, '运行日志'),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: { ...btnStyle(false), padding: '2px 8px' },
+                    onClick: () => setLogs([]),
+                  },
+                  '清空'
+                )
+              ),
+              h(
+                'div',
+                {
+                  style: {
+                    flex: 1,
+                    overflowY: 'auto',
+                    padding: '8px 12px',
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                    fontSize: '11px',
+                    lineHeight: 1.5,
+                  },
+                },
+                logs.length === 0
+                  ? h('div', { style: { opacity: 0.5 } }, '暂无输出')
+                  : logs.map((item) =>
+                      h(
+                        'div',
+                        {
+                          key: item.id,
+                          style: {
+                            color:
+                              item.level === 'error'
+                                ? '#ef4444'
+                                : item.level === 'warn'
+                                  ? '#f59e0b'
+                                  : 'inherit',
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                          },
+                        },
+                        `[${item.time}] ${item.text}`
+                      )
+                    )
+              )
+            )
+          )
+        ),
+
+        // New script modal
+        showNewModal &&
+          h(
+            'div',
+            {
+              style: {
+                position: 'fixed',
+                inset: 0,
+                background: 'rgba(0,0,0,0.5)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 9999,
+              },
+            },
+            h(
+              'div',
+              {
+                style: {
+                  width: '480px',
+                  maxWidth: '90vw',
+                  padding: '16px',
+                  borderRadius: '12px',
+                  background: 'var(--bg-primary, #1e293b)',
+                  border: '1px solid var(--border-color, rgba(148, 163, 184, 0.3))',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                },
+              },
+              h('div', { style: { fontSize: '14px', fontWeight: 600 } }, '新建酒馆助手脚本'),
+              h('input', {
+                type: 'text',
+                placeholder: '脚本名称，例如 my-script.js',
+                value: newName,
+                onChange: (e) => setNewName(e.target.value),
+                style: {
+                  padding: '7px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border-color, rgba(148, 163, 184, 0.3))',
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontSize: '12px',
+                },
+              }),
+              h('textarea', {
+                value: newCode,
+                onChange: (e) => setNewCode(e.target.value),
+                rows: 8,
+                style: {
+                  padding: '8px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border-color, rgba(148, 163, 184, 0.3))',
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                  fontSize: '12px',
+                },
+              }),
+              h(
+                'div',
+                { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+                h(
+                  'button',
+                  { type: 'button', style: btnStyle(false), onClick: () => setShowNewModal(false) },
+                  '取消'
+                ),
+                h(
+                  'button',
+                  { type: 'button', style: btnStyle(true), onClick: handleCreateScript },
+                  '创建'
+                )
+              )
+            )
+          )
+      );
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        ctx.slots.inject('sidebar.panellist', () =>
+          ctx.slots.register(
+            {
+              name: 'sidebar.panellist',
+              id: 'tavern-helper',
+              order: 25,
+              label: () => '酒馆助手',
+            },
+            TavernHelperIcon
+          )
+        );
+
+        ctx.slots.inject('main', () =>
+          ctx.slots.register(
+            {
+              name: 'main',
+              key: 'tavern-helper',
+            },
+            TavernHelperPanel
+          )
+        );
+      },
+    };
+  },
+});
