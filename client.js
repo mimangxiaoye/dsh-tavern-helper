@@ -1021,25 +1021,43 @@ window.__ModuleLoader__.load({
                   )
               ),
               selectedScript
-                ? h('textarea', {
-                    value: selectedScript.code,
-                    onChange: (e) => handleUpdateCode(e.target.value),
-                    spellCheck: false,
-                    style: {
-                      flex: 1,
-                      width: '100%',
-                      padding: '12px',
-                      border: 'none',
-                      outline: 'none',
-                      resize: 'none',
-                      background: 'transparent',
-                      color: 'inherit',
-                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-                      fontSize: '12px',
-                      lineHeight: 1.5,
-                      boxSizing: 'border-box',
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        flex: 1,
+                        padding: '16px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                        fontSize: '12px',
+                        overflowY: 'auto',
+                      },
                     },
-                  })
+                    h('div', { style: { fontWeight: 600, fontSize: '13px' } }, `脚本详情：${selectedScript.name}`),
+                    h(
+                      'div',
+                      { style: { opacity: 0.75, lineHeight: 1.7 } },
+                      `• 状态：${selectedScript.enabled ? '已启用（打开 DSH 自动运行）' : '已禁用'}`,
+                      h('br'),
+                      `• 体积：${(selectedScript.code.length / 1024).toFixed(1)} KB (${selectedScript.code.length.toLocaleString()} 字符)`,
+                      h('br'),
+                      `• 更新时间：${selectedScript.updatedAt || '-'}`
+                    ),
+                    h(
+                      'div',
+                      {
+                        style: {
+                          padding: '10px 12px',
+                          borderRadius: '8px',
+                          background: 'rgba(148, 163, 184, 0.08)',
+                          opacity: 0.85,
+                          lineHeight: 1.6,
+                        },
+                      },
+                      '已隐藏源码全文渲染（避免数百万字符导致界面卡顿）。脚本已在后台完整加载并运行。'
+                    )
+                  )
                 : h(
                     'div',
                     {
@@ -1141,7 +1159,7 @@ window.__ModuleLoader__.load({
                 },
                 logs.length === 0
                   ? h('div', { style: { opacity: 0.5 } }, '暂无输出')
-                  : logs.map((item) =>
+                  : logs.slice(-10).map((item) =>
                       h(
                         'div',
                         {
