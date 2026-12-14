@@ -175,6 +175,33 @@ window.__ModuleLoader__.load({
         );
       }
 
+      function extractExecutableCodes(rawCode, fileName) {
+        const trimmed = (rawCode || '').trim();
+        if (fileName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            const list = Array.isArray(parsed)
+              ? parsed
+              : Array.isArray(parsed.scripts)
+                ? parsed.scripts
+                : [parsed];
+            const codes = [];
+            for (const item of list) {
+              if (!item || typeof item !== 'object') continue;
+              if (item.enabled === false) continue;
+              const body = item.content ?? item.script ?? item.code ?? item.js;
+              if (typeof body === 'string' && body.trim()) {
+                codes.push({ name: item.name || fileName, code: body });
+              }
+            }
+            if (codes.length > 0) return codes;
+          } catch {
+            // fallback to raw JS
+          }
+        }
+        return [{ name: fileName, code: rawCode }];
+      }
+
       function handleRunScript(script) {
         if (!script) return;
         appendLog('info', `▶ 开始运行: ${script.name}`);
@@ -186,8 +213,9 @@ window.__ModuleLoader__.load({
           error: (...args) => appendLog('error', ...args),
         };
 
+        const eventListeners = {};
         const tavernHelperShim = {
-          getVersion: () => 'dsh-shim-1.0.0',
+          getVersion: () => 'dsh-shim-1.1.0',
           getRepoUrl: () => config.repoUrl,
           getVariables: () => ({ ...variables }),
           setVariables: (patch) => {
@@ -198,6 +226,30 @@ window.__ModuleLoader__.load({
             appendLog('info', '[triggerSlash]', cmd);
             return { ok: true, command: cmd };
           },
+          eventOn: (evt, fn) => {
+            if (!eventListeners[evt]) eventListeners[evt] = [];
+            eventListeners[evt].push(fn);
+          },
+          eventEmit: (evt, ...args) => {
+            (eventListeners[evt] || []).forEach((fn) => {
+              try { fn(...args); } catch (e) { appendLog('error', e); }
+            });
+          },
+          getChatMessages: () => [],
+          substitudeMacros: (s) => s,
+        };
+
+        const sillyTavernShim = {
+          getContext: () => ({
+            chat: [],
+            characters: [],
+            name1: 'User',
+            name2: 'Assistant',
+            eventSource: {
+              on: tavernHelperShim.eventOn,
+              emit: tavernHelperShim.eventEmit,
+            },
+          }),
         };
 
         const toastrShim = {
@@ -207,39 +259,49 @@ window.__ModuleLoader__.load({
           error: (msg) => appendLog('error', `[toastr.error] ${msg}`),
         };
 
-        try {
-          const fn = new Function(
-            'console',
-            'TavernHelper',
-            'triggerSlash',
-            'getVariables',
-            'setVariables',
-            'toastr',
-            `"use strict";\n${script.code}`
-          );
-          const result = fn(
-            sandboxConsole,
-            tavernHelperShim,
-            tavernHelperShim.triggerSlash,
-            tavernHelperShim.getVariables,
-            tavernHelperShim.setVariables,
-            toastrShim
-          );
-          if (result && typeof result.then === 'function') {
-            result
-              .then((val) => {
-                if (val !== undefined) appendLog('info', '异步返回值:', val);
-                appendLog('info', `✔ 运行完成: ${script.name}`);
-              })
-              .catch((err) => {
-                appendLog('error', `✖ 异步执行异常: ${err && err.message ? err.message : String(err)}`);
-              });
-          } else {
-            if (result !== undefined) appendLog('info', '返回值:', result);
-            appendLog('info', `✔ 运行完成: ${script.name}`);
+        // 挂载到全局，方便脚本内部异步回调或悬浮球事件访问
+        window.TavernHelper = window.TavernHelper || tavernHelperShim;
+        window.SillyTavern = window.SillyTavern || sillyTavernShim;
+        window.toastr = window.toastr || toastrShim;
+
+        const targets = extractExecutableCodes(script.code, script.name);
+        for (const target of targets) {
+          try {
+            const fn = new Function(
+              'console',
+              'TavernHelper',
+              'SillyTavern',
+              'triggerSlash',
+              'getVariables',
+              'setVariables',
+              'toastr',
+              `"use strict";\n${target.code}`
+            );
+            const result = fn(
+              sandboxConsole,
+              tavernHelperShim,
+              sillyTavernShim,
+              tavernHelperShim.triggerSlash,
+              tavernHelperShim.getVariables,
+              tavernHelperShim.setVariables,
+              toastrShim
+            );
+            if (result && typeof result.then === 'function') {
+              result
+                .then((val) => {
+                  if (val !== undefined) appendLog('info', '异步返回值:', val);
+                  appendLog('info', `✔ 运行完成: ${target.name}`);
+                })
+                .catch((err) => {
+                  appendLog('error', `✖ 异步执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
+                });
+            } else {
+              if (result !== undefined) appendLog('info', '返回值:', result);
+              appendLog('info', `✔ 运行完成: ${target.name}`);
+            }
+          } catch (err) {
+            appendLog('error', `✖ 执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
           }
-        } catch (err) {
-          appendLog('error', `✖ 执行异常: ${err && err.message ? err.message : String(err)}`);
         }
       }
 
