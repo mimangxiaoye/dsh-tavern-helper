@@ -418,6 +418,7 @@ window.__ModuleLoader__.load({
           maxContentGapMs: 0,
           duration: reqEntry.durationMs || 0,
           finishReasons: [reqEntry.finishReason || 'stop'],
+          presetCarrierDetected: false,
           warning: reqEntry.error || '',
         };
 
