@@ -239,12 +239,42 @@ window.__ModuleLoader__.load({
           substitudeMacros: (s) => s,
         };
 
+        const detectDshModel = () => {
+          try {
+            // 尝试从 DSH 底部输入框的模型选择器按钮文本读取当前模型名
+            const buttons = Array.from(document.querySelectorAll('button'));
+            for (const btn of buttons) {
+              const txt = (btn.textContent || '').trim();
+              if (/gemini|claude|gpt|deepseek|o1|o3|qwen|llama/i.test(txt) && txt.length < 64) {
+                return txt.split(/\s+/)[0];
+              }
+            }
+          } catch {
+            // ignore
+          }
+          return 'gemini-4-hydrogen';
+        };
+
+        const currentModel = detectDshModel();
+        const chatCompletionSettings = {
+          chat_completion_source: 'custom',
+          custom_api_format: 'openai',
+          custom_model: currentModel,
+          openai_model: currentModel,
+          google_model: currentModel,
+          claude_model: currentModel,
+          model: currentModel,
+        };
+
         const sillyTavernShim = {
           getContext: () => ({
             chat: [],
             characters: [],
             name1: 'User',
             name2: 'Assistant',
+            mainApi: 'openai',
+            oai_settings: chatCompletionSettings,
+            chatCompletionSettings,
             eventSource: {
               on: tavernHelperShim.eventOn,
               emit: tavernHelperShim.eventEmit,
