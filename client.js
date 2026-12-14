@@ -9,6 +9,47 @@ window.__ModuleLoader__.load({
     const STORAGE_KEY_CONFIG = 'dsh-tavern-helper:config:v1';
     const DEFAULT_REPO_URL = 'https://github.com/N0VI028/JS-Slash-Runner.git';
 
+    const globalLogBuffer = window.__dshTavernLogs__ || (window.__dshTavernLogs__ = []);
+    const logSubscribers = new Set();
+    const syncedTwintailReqIds = window.__dshTwintailSyncedIds__ || (window.__dshTwintailSyncedIds__ = new Set());
+
+    function pushGlobalLog(level, ...args) {
+      const text = args
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          try {
+            return JSON.stringify(item, null, 2);
+          } catch {
+            return String(item);
+          }
+        })
+        .join(' ');
+      const time = new Date().toLocaleTimeString();
+      const entry = { id: `${Date.now()}-${Math.random()}`, time, level, text };
+      globalLogBuffer.push(entry);
+      if (globalLogBuffer.length > 200) {
+        globalLogBuffer.splice(0, globalLogBuffer.length - 200);
+      }
+      logSubscribers.forEach((fn) => {
+        try {
+          fn(globalLogBuffer.slice());
+        } catch {
+          // ignore
+        }
+      });
+    }
+
+    function clearGlobalLogs() {
+      globalLogBuffer.length = 0;
+      logSubscribers.forEach((fn) => {
+        try {
+          fn([]);
+        } catch {
+          // ignore
+        }
+      });
+    }
+
     function loadScripts() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY_SCRIPTS);
@@ -31,14 +72,14 @@ window.__ModuleLoader__.load({
     function loadConfig() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY_CONFIG);
-        if (!raw) return { repoUrl: DEFAULT_REPO_URL, enabled: false };
+        if (!raw) return { repoUrl: DEFAULT_REPO_URL, enabled: true };
         const parsed = JSON.parse(raw);
         return {
           repoUrl: parsed.repoUrl || DEFAULT_REPO_URL,
-          enabled: Boolean(parsed.enabled),
+          enabled: parsed.enabled !== undefined ? Boolean(parsed.enabled) : true,
         };
       } catch {
-        return { repoUrl: DEFAULT_REPO_URL, enabled: false };
+        return { repoUrl: DEFAULT_REPO_URL, enabled: true };
       }
     }
 
@@ -47,6 +88,372 @@ window.__ModuleLoader__.load({
         localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(cfg));
       } catch {
         // ignore
+      }
+    }
+
+    function extractExecutableCodes(rawCode, fileName) {
+      const trimmed = (rawCode || '').trim();
+      if (fileName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          const list = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed.scripts)
+              ? parsed.scripts
+              : [parsed];
+          const codes = [];
+          for (const item of list) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.enabled === false) continue;
+            const body = item.content ?? item.script ?? item.code ?? item.js;
+            if (typeof body === 'string' && body.trim()) {
+              codes.push({ name: item.name || fileName, code: body });
+            }
+          }
+          if (codes.length > 0) return codes;
+        } catch {
+          // fallback to raw JS
+        }
+      }
+      return [{ name: fileName, code: rawCode }];
+    }
+
+    function detectDshModelFromDom() {
+      try {
+        const buttons = Array.from(document.querySelectorAll('button'));
+        for (const btn of buttons) {
+          const txt = (btn.textContent || '').trim();
+          if (/gemini|claude|gpt|deepseek|argon|hydrogen|o1|o3|qwen|llama/i.test(txt) && txt.length < 64) {
+            return txt.split(/\s+/)[0];
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return 'gemini-4-hydrogen';
+    }
+
+    function ensureGlobalShims() {
+      if (!window.__dshOriginalNativeFetch__) {
+        window.__dshOriginalNativeFetch__ = window.fetch;
+      }
+      const eventListeners = window.__dshTavernEventListeners__ || (window.__dshTavernEventListeners__ = {});
+      const variables = window.__dshTavernVariables__ || (window.__dshTavernVariables__ = {});
+      const cfg = loadConfig();
+
+      const tavernHelperShim = {
+        getVersion: () => 'dsh-shim-1.2.0',
+        getRepoUrl: () => cfg.repoUrl,
+        getVariables: () => ({ ...variables }),
+        setVariables: (patch) => {
+          Object.assign(variables, patch || {});
+          pushGlobalLog('info', '[TavernHelper.setVariables]', patch);
+        },
+        triggerSlash: async (cmd) => {
+          pushGlobalLog('info', '[triggerSlash]', cmd);
+          return { ok: true, command: cmd };
+        },
+        eventOn: (evt, fn) => {
+          if (!eventListeners[evt]) eventListeners[evt] = [];
+          if (!eventListeners[evt].includes(fn)) {
+            eventListeners[evt].push(fn);
+          }
+        },
+        eventEmit: (evt, ...args) => {
+          (eventListeners[evt] || []).forEach((fn) => {
+            try {
+              fn(...args);
+            } catch (e) {
+              pushGlobalLog('error', e);
+            }
+          });
+        },
+        getChatMessages: () => [],
+        substitudeMacros: (s) => s,
+      };
+
+      const currentModel = detectDshModelFromDom();
+      const chatCompletionSettings = window.__dshChatCompletionSettings__ || (window.__dshChatCompletionSettings__ = {
+        chat_completion_source: 'custom',
+        custom_api_format: 'openai',
+        custom_model: currentModel,
+        openai_model: currentModel,
+        google_model: currentModel,
+        claude_model: currentModel,
+        model: currentModel,
+      });
+
+      const sillyTavernShim = {
+        getContext: () => ({
+          chat: [],
+          characters: [],
+          name1: 'User',
+          name2: 'Assistant',
+          mainApi: 'openai',
+          oai_settings: chatCompletionSettings,
+          chatCompletionSettings,
+          eventSource: {
+            on: tavernHelperShim.eventOn,
+            emit: tavernHelperShim.eventEmit,
+          },
+        }),
+      };
+
+      const toastrShim = {
+        info: (msg) => pushGlobalLog('info', `[toastr.info] ${msg}`),
+        success: (msg) => pushGlobalLog('info', `[toastr.success] ${msg}`),
+        warning: (msg) => pushGlobalLog('warn', `[toastr.warning] ${msg}`),
+        error: (msg) => pushGlobalLog('error', `[toastr.error] ${msg}`),
+      };
+
+      window.TavernHelper = tavernHelperShim;
+      window.SillyTavern = sillyTavernShim;
+      window.toastr = toastrShim;
+
+      return { tavernHelperShim, sillyTavernShim, toastrShim, eventListeners };
+    }
+
+    function executeScriptEntry(script, forceEnable = false) {
+      if (!script) return;
+      const cfg = loadConfig();
+      if (!forceEnable && !cfg.enabled) {
+        pushGlobalLog('warn', '酒馆助手总开关已关闭，请先点击右上角“总开关”开启后再运行脚本。');
+        return;
+      }
+      pushGlobalLog('info', `▶ 开始运行: ${script.name}`);
+
+      const sandboxConsole = {
+        log: (...args) => pushGlobalLog('log', ...args),
+        info: (...args) => pushGlobalLog('info', ...args),
+        warn: (...args) => pushGlobalLog('warn', ...args),
+        error: (...args) => pushGlobalLog('error', ...args),
+      };
+
+      const { tavernHelperShim, sillyTavernShim, toastrShim, eventListeners } = ensureGlobalShims();
+      const targets = extractExecutableCodes(script.code, script.name);
+
+      for (const target of targets) {
+        try {
+          const fn = new Function(
+            'console',
+            'TavernHelper',
+            'SillyTavern',
+            'triggerSlash',
+            'getVariables',
+            'setVariables',
+            'toastr',
+            `"use strict";\n${target.code}`
+          );
+          const result = fn(
+            sandboxConsole,
+            tavernHelperShim,
+            sillyTavernShim,
+            tavernHelperShim.triggerSlash,
+            tavernHelperShim.getVariables,
+            tavernHelperShim.setVariables,
+            toastrShim
+          );
+          const reportDiagnostics = () => {
+            const fetchHooked = Boolean(
+              window.fetch?.__twintailFetchWrapper__ ||
+                (window.__dshOriginalNativeFetch__ && window.fetch !== window.__dshOriginalNativeFetch__)
+            );
+            const eventCount = Object.values(eventListeners).reduce((acc, arr) => acc + arr.length, 0);
+            const hasTwintail = Boolean(window.__twintailPlugin__ || document.getElementById('twintail-floating-fab'));
+            pushGlobalLog(
+              'info',
+              `[运行诊断] fetch接管=${fetchHooked ? '是' : '否'} | 事件监听=${eventCount} | 双马尾实例=${hasTwintail ? '已挂载' : '未检测到'}`
+            );
+          };
+          if (result && typeof result.then === 'function') {
+            result
+              .then((val) => {
+                if (val !== undefined) pushGlobalLog('info', '异步返回值:', val);
+                pushGlobalLog('info', `✔ 运行完成: ${target.name}`);
+                reportDiagnostics();
+              })
+              .catch((err) => {
+                pushGlobalLog('error', `✖ 异步执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
+              });
+          } else {
+            if (result !== undefined) pushGlobalLog('info', '返回值:', result);
+            pushGlobalLog('info', `✔ 运行完成: ${target.name}`);
+            reportDiagnostics();
+          }
+        } catch (err) {
+          pushGlobalLog('error', `✖ 执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    // Feed real DSH Host request into Twintail Plugin's runHistory so Twintail's "日志" tab displays live cards
+    function syncDshRequestIntoTwintail(reqEntry) {
+      try {
+        const tw = window.__twintailPlugin__;
+        if (!tw || !tw._internals || typeof tw._internals.getRuntimeState !== 'function') return;
+        const runtime = tw._internals.getRuntimeState();
+        if (!runtime || !Array.isArray(runtime.runHistory)) return;
+
+        const messages =
+          Array.isArray(reqEntry.sampleMessages) && reqEntry.sampleMessages.length > 0
+            ? reqEntry.sampleMessages
+            : [{ role: 'user', content: `[DSH #${reqEntry.id}]` }];
+
+        const fakePayload = JSON.stringify({
+          chat_completion_source: 'custom',
+          model: reqEntry.model || 'gemini-4-hydrogen',
+          stream: true,
+          messages,
+        });
+
+        let summary = {};
+        try {
+          if (typeof tw.prepareRequest === 'function') {
+            const prep = tw.prepareRequest(fakePayload, '/api/backends/chat-completions/generate', {});
+            if (prep && prep.summary) {
+              summary = prep.summary;
+            }
+          }
+        } catch {
+          // ignore prepareRequest fallback
+        }
+
+        const runId = 10000 + Number(reqEntry.id || 1);
+        const isDone = reqEntry.status === 'done';
+        const isErr = reqEntry.status === 'error';
+        const estOutTokens = reqEntry.outputTokens || Math.max(1, Math.round((reqEntry.chars || 0) / 2.2));
+        const estInTokens = reqEntry.inputTokens || summary.finalInputTokens || summary.rawInputTokens || 0;
+
+        const snap = {
+          ...summary,
+          id: runId,
+          time: reqEntry.startedAt || Date.now(),
+          phase: isDone ? 'done' : isErr ? 'error' : 'streaming',
+          requestTier: summary.requestTier || 'story',
+          model: reqEntry.model || summary.model || 'gemini-4-hydrogen',
+          channel: `${reqEntry.provider || 'dsh'}:${reqEntry.model || 'unknown'}`,
+          rawInputTokens: estInTokens,
+          finalInputTokens: estInTokens,
+          estimatedOutputTokens: estOutTokens,
+          recoveredChars: reqEntry.chars || 0,
+          endedCleanly: isDone ? true : isErr ? false : null,
+          streamed: true,
+          headerMs: reqEntry.firstByteMs || 120,
+          firstByteMs: reqEntry.firstByteMs || 120,
+          firstContentMs: reqEntry.firstByteMs || 150,
+          upstreamBytes: (reqEntry.chars || 0) * 3,
+          upstreamRecords: Math.max(1, Math.ceil((reqEntry.chars || 0) / 20)),
+          upstreamHeartbeats: 0,
+          localHeartbeats: 0,
+          lastByteMs: reqEntry.durationMs || 0,
+          maxByteGapMs: 0,
+          maxContentGapMs: 0,
+          duration: reqEntry.durationMs || 0,
+          finishReasons: [reqEntry.finishReason || 'stop'],
+          warning: reqEntry.error || '',
+        };
+
+        const pos = runtime.runHistory.findIndex((r) => r && r.id === runId);
+        if (pos >= 0) {
+          runtime.runHistory[pos] = snap;
+        } else {
+          runtime.runHistory.unshift(snap);
+          if (runtime.runHistory.length > 30) runtime.runHistory.length = 30;
+        }
+        runtime.lastStoryRun = snap;
+        runtime.lastRun = snap;
+      } catch {
+        // ignore
+      }
+    }
+
+    function startBackgroundHostSync() {
+      if (window.__dshTavernHostSyncTimer__) return;
+      let lastSeenMap = new Map();
+      let reportedError = false;
+
+      const poll = async () => {
+        const cfg = loadConfig();
+        if (!cfg.enabled) return;
+        try {
+          const twSettings = window.__twintailPlugin__?.getSettings?.() || {};
+          const rawFetch = window.__dshOriginalNativeFetch__ || window.fetch;
+
+          rawFetch('/api/tavern-helper/settings', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: cfg.enabled, settings: twSettings }),
+          }).catch(() => {});
+
+          const res = await rawFetch('/api/tavern-helper/status', { credentials: 'include' });
+          if (!res.ok) {
+            if (!reportedError) {
+              reportedError = true;
+              pushGlobalLog('warn', `[Host同步异常] HTTP ${res.status} ${res.statusText}`);
+            }
+            return;
+          }
+          reportedError = false;
+          const data = await res.json();
+
+          const detectedModel = data?.selection?.model || detectDshModelFromDom();
+          if (detectedModel && window.SillyTavern) {
+            const ctxObj = window.SillyTavern.getContext();
+            if (ctxObj?.chatCompletionSettings) {
+              ctxObj.chatCompletionSettings.model = detectedModel;
+              ctxObj.chatCompletionSettings.custom_model = detectedModel;
+              ctxObj.chatCompletionSettings.openai_model = detectedModel;
+              ctxObj.chatCompletionSettings.google_model = detectedModel;
+              ctxObj.chatCompletionSettings.claude_model = detectedModel;
+            }
+          }
+
+          if (Array.isArray(data?.requests)) {
+            const ordered = data.requests.slice().reverse();
+            for (const r of ordered) {
+              const prevStatus = lastSeenMap.get(r.id);
+              syncDshRequestIntoTwintail(r);
+              if (prevStatus !== r.status) {
+                lastSeenMap.set(r.id, r.status);
+                const detail =
+                  r.status === 'done'
+                    ? ` · ${r.chars}字 · In:${r.inputTokens || 0}/Out:${r.outputTokens || 0} tok · ${r.durationMs}ms`
+                    : '';
+                const tag = r.bridgeActive ? ' [双马尾已介入]' : '';
+                pushGlobalLog('info', `[DSH请求 #${r.id}]${tag} ${r.provider}/${r.model} (${r.status}${detail})`);
+                if (window.TavernHelper?.eventEmit) {
+                  window.TavernHelper.eventEmit('dsh:llm-request', r);
+                }
+              }
+            }
+          }
+        } catch (err) {
+          if (!reportedError) {
+            reportedError = true;
+            pushGlobalLog('warn', `[Host同步异常] ${err && err.message ? err.message : String(err)}`);
+          }
+        }
+      };
+
+      pushGlobalLog('info', '[Host同步] 后台实时请求桥接已启动');
+      poll();
+      window.__dshTavernHostSyncTimer__ = setInterval(poll, 2000);
+    }
+
+    function autoBootEnabledScripts() {
+      if (window.__dshTavernAutoBooted__) return;
+      window.__dshTavernAutoBooted__ = true;
+      ensureGlobalShims();
+      startBackgroundHostSync();
+
+      const cfg = loadConfig();
+      if (!cfg.enabled) return;
+      const scripts = loadScripts();
+      for (const script of scripts) {
+        if (script && script.enabled) {
+          executeScriptEntry(script, true);
+        }
       }
     }
 
@@ -80,12 +487,18 @@ window.__ModuleLoader__.load({
         return initial.length > 0 ? initial[0].id : null;
       });
       const [config, setConfig] = useState(loadConfig);
-      const [logs, setLogs] = useState([]);
-      const [variables, setVariables] = useState({});
+      const [logs, setLogs] = useState(() => globalLogBuffer.slice());
       const [showNewModal, setShowNewModal] = useState(false);
       const [newName, setNewName] = useState('');
       const [newCode, setNewCode] = useState('// 酒馆助手示例脚本\nconsole.log("Tavern Helper Ready!", TavernHelper.getVersion());\n');
       const fileInputRef = useRef(null);
+
+      useEffect(() => {
+        const onLogsChange = (nextLogs) => setLogs(nextLogs);
+        logSubscribers.add(onLogsChange);
+        setLogs(globalLogBuffer.slice());
+        return () => logSubscribers.delete(onLogsChange);
+      }, []);
 
       useEffect(() => {
         saveScripts(scripts);
@@ -95,82 +508,7 @@ window.__ModuleLoader__.load({
         saveConfig(config);
       }, [config]);
 
-      useEffect(() => {
-        if (!config.enabled) return;
-        let lastSeenId = 0;
-        let reportedError = false;
-        const syncHostStatus = async () => {
-          try {
-            const twSettings = window.__twintailPlugin__?.getSettings?.() || {};
-            fetch('/api/tavern-helper/settings', {
-              method: 'POST',
-              credentials: 'include',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ enabled: config.enabled, settings: twSettings }),
-            }).catch(() => {});
-
-            const res = await fetch('/api/tavern-helper/status', { credentials: 'include' });
-            if (!res.ok) {
-              if (!reportedError) {
-                reportedError = true;
-                appendLog('warn', `[Host同步异常] HTTP ${res.status} ${res.statusText}`);
-              }
-              return;
-            }
-            const data = await res.json();
-            if (data?.selection?.model && window.SillyTavern) {
-              const ctxObj = window.SillyTavern.getContext();
-              if (ctxObj?.chatCompletionSettings) {
-                ctxObj.chatCompletionSettings.model = data.selection.model;
-                ctxObj.chatCompletionSettings.custom_model = data.selection.model;
-                ctxObj.chatCompletionSettings.openai_model = data.selection.model;
-                ctxObj.chatCompletionSettings.google_model = data.selection.model;
-              }
-            }
-            if (Array.isArray(data?.requests)) {
-              const fresh = data.requests.filter((r) => r.id > lastSeenId).reverse();
-              for (const r of fresh) {
-                lastSeenId = Math.max(lastSeenId, r.id);
-                const detail = r.status === 'done' ? ` · ${r.chars}字 · ${r.durationMs}ms` : '';
-                const tag = r.bridgeActive ? ' [双马尾桥接]' : '';
-                appendLog('info', `[DSH请求 #${r.id}]${tag} ${r.provider}/${r.model} (${r.status}${detail})`);
-                if (window.TavernHelper?.eventEmit) {
-                  window.TavernHelper.eventEmit('dsh:llm-request', r);
-                }
-              }
-            }
-          } catch {
-            // ignore polling errors
-          }
-        };
-        syncHostStatus();
-        const timer = setInterval(syncHostStatus, 3000);
-        return () => clearInterval(timer);
-      }, [config.enabled]);
-
-      useEffect(() => {
-        if (!config.enabled) return;
-        scripts.forEach((s) => {
-          if (s.enabled) handleRunScript(s, true);
-        });
-      }, []);
-
       const selectedScript = scripts.find((s) => s.id === selectedId) || null;
-
-      function appendLog(level, ...args) {
-        const text = args
-          .map((item) => {
-            if (typeof item === 'string') return item;
-            try {
-              return JSON.stringify(item, null, 2);
-            } catch {
-              return String(item);
-            }
-          })
-          .join(' ');
-        const time = new Date().toLocaleTimeString();
-        setLogs((prev) => [...prev.slice(-199), { id: `${Date.now()}-${Math.random()}`, time, level, text }]);
-      }
 
       function handleImportFiles(event) {
         const files = Array.from(event.target.files || []);
@@ -190,12 +528,12 @@ window.__ModuleLoader__.load({
             };
             setScripts((prev) => [entry, ...prev]);
             setSelectedId(id);
-            appendLog('info', `已导入脚本: ${file.name} (${content.length} 字符)`);
+            pushGlobalLog('info', `已导入脚本: ${file.name} (${content.length} 字符)`);
             if (entry.enabled) {
               if (!config.enabled) {
                 setConfig((prev) => ({ ...prev, enabled: true }));
               }
-              handleRunScript(entry, true);
+              executeScriptEntry(entry, true);
             }
           };
           reader.readAsText(file, 'utf-8');
@@ -217,7 +555,8 @@ window.__ModuleLoader__.load({
         setSelectedId(id);
         setShowNewModal(false);
         setNewName('');
-        appendLog('info', `已新建脚本: ${trimmed}`);
+        pushGlobalLog('info', `已新建脚本: ${trimmed}`);
+        executeScriptEntry(entry, true);
       }
 
       function handleToggleScript(id) {
@@ -230,9 +569,9 @@ window.__ModuleLoader__.load({
           if (!config.enabled) {
             setConfig((prev) => ({ ...prev, enabled: true }));
           }
-          handleRunScript(updated, true);
+          executeScriptEntry(updated, true);
         } else {
-          appendLog('warn', `⏹ 已禁用脚本: ${target.name}`);
+          pushGlobalLog('warn', `⏹ 已禁用脚本: ${target.name}`);
         }
       }
 
@@ -244,7 +583,7 @@ window.__ModuleLoader__.load({
           }
           return next;
         });
-        appendLog('warn', '已删除脚本');
+        pushGlobalLog('warn', '已删除脚本');
       }
 
       function handleUpdateCode(code) {
@@ -252,182 +591,6 @@ window.__ModuleLoader__.load({
         setScripts((prev) =>
           prev.map((s) => (s.id === selectedScript.id ? { ...s, code, updatedAt: new Date().toISOString() } : s))
         );
-      }
-
-      function extractExecutableCodes(rawCode, fileName) {
-        const trimmed = (rawCode || '').trim();
-        if (fileName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
-          try {
-            const parsed = JSON.parse(trimmed);
-            const list = Array.isArray(parsed)
-              ? parsed
-              : Array.isArray(parsed.scripts)
-                ? parsed.scripts
-                : [parsed];
-            const codes = [];
-            for (const item of list) {
-              if (!item || typeof item !== 'object') continue;
-              if (item.enabled === false) continue;
-              const body = item.content ?? item.script ?? item.code ?? item.js;
-              if (typeof body === 'string' && body.trim()) {
-                codes.push({ name: item.name || fileName, code: body });
-              }
-            }
-            if (codes.length > 0) return codes;
-          } catch {
-            // fallback to raw JS
-          }
-        }
-        return [{ name: fileName, code: rawCode }];
-      }
-
-      function handleRunScript(script, forceEnable = false) {
-        if (!script) return;
-        if (!forceEnable && !config.enabled) {
-          appendLog('warn', '酒馆助手总开关已关闭，请先点击右上角“总开关”开启后再运行脚本。');
-          return;
-        }
-        appendLog('info', `▶ 开始运行: ${script.name}`);
-
-        const sandboxConsole = {
-          log: (...args) => appendLog('log', ...args),
-          info: (...args) => appendLog('info', ...args),
-          warn: (...args) => appendLog('warn', ...args),
-          error: (...args) => appendLog('error', ...args),
-        };
-
-        const eventListeners = {};
-        const tavernHelperShim = {
-          getVersion: () => 'dsh-shim-1.1.0',
-          getRepoUrl: () => config.repoUrl,
-          getVariables: () => ({ ...variables }),
-          setVariables: (patch) => {
-            setVariables((prev) => ({ ...prev, ...(patch || {}) }));
-            appendLog('info', '[TavernHelper.setVariables]', patch);
-          },
-          triggerSlash: async (cmd) => {
-            appendLog('info', '[triggerSlash]', cmd);
-            return { ok: true, command: cmd };
-          },
-          eventOn: (evt, fn) => {
-            if (!eventListeners[evt]) eventListeners[evt] = [];
-            eventListeners[evt].push(fn);
-          },
-          eventEmit: (evt, ...args) => {
-            (eventListeners[evt] || []).forEach((fn) => {
-              try { fn(...args); } catch (e) { appendLog('error', e); }
-            });
-          },
-          getChatMessages: () => [],
-          substitudeMacros: (s) => s,
-        };
-
-        const detectDshModel = () => {
-          try {
-            // 尝试从 DSH 底部输入框的模型选择器按钮文本读取当前模型名
-            const buttons = Array.from(document.querySelectorAll('button'));
-            for (const btn of buttons) {
-              const txt = (btn.textContent || '').trim();
-              if (/gemini|claude|gpt|deepseek|o1|o3|qwen|llama/i.test(txt) && txt.length < 64) {
-                return txt.split(/\s+/)[0];
-              }
-            }
-          } catch {
-            // ignore
-          }
-          return 'gemini-4-hydrogen';
-        };
-
-        const currentModel = detectDshModel();
-        const chatCompletionSettings = {
-          chat_completion_source: 'custom',
-          custom_api_format: 'openai',
-          custom_model: currentModel,
-          openai_model: currentModel,
-          google_model: currentModel,
-          claude_model: currentModel,
-          model: currentModel,
-        };
-
-        const sillyTavernShim = {
-          getContext: () => ({
-            chat: [],
-            characters: [],
-            name1: 'User',
-            name2: 'Assistant',
-            mainApi: 'openai',
-            oai_settings: chatCompletionSettings,
-            chatCompletionSettings,
-            eventSource: {
-              on: tavernHelperShim.eventOn,
-              emit: tavernHelperShim.eventEmit,
-            },
-          }),
-        };
-
-        const toastrShim = {
-          info: (msg) => appendLog('info', `[toastr.info] ${msg}`),
-          success: (msg) => appendLog('info', `[toastr.success] ${msg}`),
-          warning: (msg) => appendLog('warn', `[toastr.warning] ${msg}`),
-          error: (msg) => appendLog('error', `[toastr.error] ${msg}`),
-        };
-
-        // 挂载到全局，方便脚本内部异步回调或悬浮球事件访问
-        window.TavernHelper = window.TavernHelper || tavernHelperShim;
-        window.SillyTavern = window.SillyTavern || sillyTavernShim;
-        window.toastr = window.toastr || toastrShim;
-
-        const rawFetch = window.fetch;
-        const targets = extractExecutableCodes(script.code, script.name);
-        for (const target of targets) {
-          try {
-            const fn = new Function(
-              'console',
-              'TavernHelper',
-              'SillyTavern',
-              'triggerSlash',
-              'getVariables',
-              'setVariables',
-              'toastr',
-              `"use strict";\n${target.code}`
-            );
-            const result = fn(
-              sandboxConsole,
-              tavernHelperShim,
-              sillyTavernShim,
-              tavernHelperShim.triggerSlash,
-              tavernHelperShim.getVariables,
-              tavernHelperShim.setVariables,
-              toastrShim
-            );
-            const reportDiagnostics = () => {
-              const fetchHooked = window.fetch !== rawFetch;
-              const eventCount = Object.values(eventListeners).reduce((acc, arr) => acc + arr.length, 0);
-              const hasTwintail = Boolean(window.__twintailPlugin__ || document.getElementById('twintail-floating-fab'));
-              appendLog(
-                'info',
-                `[运行诊断] fetch接管=${fetchHooked ? '是' : '否'} | 事件监听=${eventCount} | 双马尾实例=${hasTwintail ? '已挂载' : '未检测到'}`
-              );
-            };
-            if (result && typeof result.then === 'function') {
-              result
-                .then((val) => {
-                  if (val !== undefined) appendLog('info', '异步返回值:', val);
-                  appendLog('info', `✔ 运行完成: ${target.name}`);
-                  reportDiagnostics();
-                })
-                .catch((err) => {
-                  appendLog('error', `✖ 异步执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
-                });
-            } else {
-              if (result !== undefined) appendLog('info', '返回值:', result);
-              appendLog('info', `✔ 运行完成: ${target.name}`);
-              reportDiagnostics();
-            }
-          } catch (err) {
-            appendLog('error', `✖ 执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
-          }
-        }
       }
 
       const cardStyle = {
@@ -483,7 +646,7 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: { fontSize: '12px', opacity: 0.7 } },
-                '导入、管理并调试酒馆助手脚本（支持 .js / .ts / .mjs / .json）'
+                '导入、管理并调试酒馆助手脚本（已桥接 DSH Host 实时请求与双马尾面板）'
               )
             )
           ),
@@ -500,8 +663,15 @@ window.__ModuleLoader__.load({
                 },
                 onClick: () => {
                   const next = !config.enabled;
-                  setConfig({ ...config, enabled: next });
-                  appendLog(next ? 'info' : 'warn', next ? '已开启酒馆助手脚本运行' : '已关闭酒馆助手脚本运行');
+                  const nextCfg = { ...config, enabled: next };
+                  setConfig(nextCfg);
+                  saveConfig(nextCfg);
+                  pushGlobalLog(next ? 'info' : 'warn', next ? '已开启酒馆助手脚本运行' : '已关闭酒馆助手脚本运行');
+                  if (next) {
+                    scripts.forEach((s) => {
+                      if (s.enabled) executeScriptEntry(s, true);
+                    });
+                  }
                 },
               },
               config.enabled ? '总开关：已开启' : '总开关：已关闭'
@@ -579,7 +749,7 @@ window.__ModuleLoader__.load({
             {
               type: 'button',
               style: btnStyle(false),
-              onClick: () => setConfig({ repoUrl: DEFAULT_REPO_URL }),
+              onClick: () => setConfig({ ...config, repoUrl: DEFAULT_REPO_URL }),
             },
             '重置默认'
           )
@@ -687,7 +857,7 @@ window.__ModuleLoader__.load({
                             cursor: 'pointer',
                             flexShrink: 0,
                           },
-                          title: s.enabled ? '点击禁用此脚本' : '点击启用此脚本',
+                          title: s.enabled ? '点击禁用此脚本' : '点击启用并运行此脚本',
                         },
                         s.enabled ? '已启用' : '已禁用'
                       )
@@ -773,7 +943,16 @@ window.__ModuleLoader__.load({
                   })
                 : h(
                     'div',
-                    { style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', opacity: 0.6 } },
+                    {
+                      style: {
+                        flex: 1,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '12px',
+                        opacity: 0.6,
+                      },
+                    },
                     '请从左侧选择一个脚本，或导入新脚本。'
                   )
             ),
@@ -784,7 +963,7 @@ window.__ModuleLoader__.load({
               {
                 style: {
                   ...cardStyle,
-                  height: '160px',
+                  height: '180px',
                   display: 'flex',
                   flexDirection: 'column',
                   overflow: 'hidden',
@@ -803,13 +982,13 @@ window.__ModuleLoader__.load({
                     fontWeight: 600,
                   },
                 },
-                h('span', null, '运行日志'),
+                h('span', null, '运行日志 (实时同步 DSH 请求与双马尾状态)'),
                 h(
                   'button',
                   {
                     type: 'button',
                     style: { ...btnStyle(false), padding: '2px 8px' },
-                    onClick: () => setLogs([]),
+                    onClick: clearGlobalLogs,
                   },
                   '清空'
                 )
@@ -930,144 +1109,10 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function extractExecutableCodes(rawCode, fileName) {
-      const trimmed = (rawCode || '').trim();
-      if (fileName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        try {
-          const parsed = JSON.parse(trimmed);
-          const list = Array.isArray(parsed)
-            ? parsed
-            : Array.isArray(parsed.scripts)
-              ? parsed.scripts
-              : [parsed];
-          const codes = [];
-          for (const item of list) {
-            if (!item || typeof item !== 'object') continue;
-            if (item.enabled === false) continue;
-            const body = item.content ?? item.script ?? item.code ?? item.js;
-            if (typeof body === 'string' && body.trim()) {
-              codes.push({ name: item.name || fileName, code: body });
-            }
-          }
-          if (codes.length > 0) return codes;
-        } catch {
-          // fallback to raw JS
-        }
-      }
-      return [{ name: fileName, code: rawCode }];
-    }
-
-    function ensureGlobalShims(appendLog) {
-      const eventListeners = window.__dshTavernEventListeners__ || (window.__dshTavernEventListeners__ = {});
-      const cfg = loadConfig();
-      const variables = {};
-
-      const tavernHelperShim = window.TavernHelper || {
-        getVersion: () => 'dsh-shim-1.1.0',
-        getRepoUrl: () => cfg.repoUrl,
-        getVariables: () => ({ ...variables }),
-        setVariables: (patch) => {
-          Object.assign(variables, patch || {});
-          if (appendLog) appendLog('info', '[TavernHelper.setVariables]', patch);
-        },
-        triggerSlash: async (cmd) => {
-          if (appendLog) appendLog('info', '[triggerSlash]', cmd);
-          return { ok: true, command: cmd };
-        },
-        eventOn: (evt, fn) => {
-          if (!eventListeners[evt]) eventListeners[evt] = [];
-          eventListeners[evt].push(fn);
-        },
-        eventEmit: (evt, ...args) => {
-          (eventListeners[evt] || []).forEach((fn) => {
-            try { fn(...args); } catch (e) { if (appendLog) appendLog('error', e); }
-          });
-        },
-        getChatMessages: () => [],
-        substitudeMacros: (s) => s,
-      };
-
-      const chatCompletionSettings = {
-        chat_completion_source: 'custom',
-        custom_api_format: 'openai',
-        custom_model: 'gemini-4-hydrogen',
-        openai_model: 'gemini-4-hydrogen',
-        google_model: 'gemini-4-hydrogen',
-        claude_model: 'gemini-4-hydrogen',
-        model: 'gemini-4-hydrogen',
-      };
-
-      const sillyTavernShim = window.SillyTavern || {
-        getContext: () => ({
-          chat: [],
-          characters: [],
-          name1: 'User',
-          name2: 'Assistant',
-          mainApi: 'openai',
-          oai_settings: chatCompletionSettings,
-          chatCompletionSettings,
-          eventSource: {
-            on: tavernHelperShim.eventOn,
-            emit: tavernHelperShim.eventEmit,
-          },
-        }),
-      };
-
-      const toastrShim = window.toastr || {
-        info: (msg) => appendLog && appendLog('info', `[toastr.info] ${msg}`),
-        success: (msg) => appendLog && appendLog('info', `[toastr.success] ${msg}`),
-        warning: (msg) => appendLog && appendLog('warn', `[toastr.warning] ${msg}`),
-        error: (msg) => appendLog && appendLog('error', `[toastr.error] ${msg}`),
-      };
-
-      window.TavernHelper = tavernHelperShim;
-      window.SillyTavern = sillyTavernShim;
-      window.toastr = toastrShim;
-      return { tavernHelperShim, sillyTavernShim, toastrShim, eventListeners };
-    }
-
-    function autoBootEnabledScripts() {
-      if (window.__dshTavernAutoBooted__) return;
-      window.__dshTavernAutoBooted__ = true;
-      const cfg = loadConfig();
-      if (!cfg.enabled) return;
-      const scripts = loadScripts();
-      const { tavernHelperShim, sillyTavernShim, toastrShim } = ensureGlobalShims(null);
-      for (const script of scripts) {
-        if (!script || !script.enabled) continue;
-        const targets = extractExecutableCodes(script.code, script.name);
-        for (const target of targets) {
-          try {
-            const fn = new Function(
-              'console',
-              'TavernHelper',
-              'SillyTavern',
-              'triggerSlash',
-              'getVariables',
-              'setVariables',
-              'toastr',
-              `"use strict";\n${target.code}`
-            );
-            fn(
-              console,
-              tavernHelperShim,
-              sillyTavernShim,
-              tavernHelperShim.triggerSlash,
-              tavernHelperShim.getVariables,
-              tavernHelperShim.setVariables,
-              toastrShim
-            );
-          } catch {
-            // errors will be visible when panel runs or in devtools
-          }
-        }
-      }
-    }
-
     return {
       inject: ['slots'],
       apply(ctx) {
-        setTimeout(autoBootEnabledScripts, 800);
+        setTimeout(autoBootEnabledScripts, 500);
 
         ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register(
