@@ -109,7 +109,20 @@ export function apply(ctx) {
       kind: 'exact',
       path: '/api/tavern-helper/status',
       auth: 'anonymous',
-      resource: async () => {
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1');
+          const en = url.searchParams.get('enabled');
+          if (en !== null) {
+            hostState.enabled = en === '1' || en === 'true';
+          }
+          const pe = url.searchParams.get('pluginEnabled');
+          if (pe !== null) {
+            hostState.settings = { ...hostState.settings, pluginEnabled: pe === '1' || pe === 'true' };
+          }
+        } catch {
+          // ignore
+        }
         let selection = null;
         try {
           selection = subCtx.agentDefaultModel?.currentSelection?.() || null;

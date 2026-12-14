@@ -391,15 +391,12 @@ window.__ModuleLoader__.load({
         try {
           const twSettings = window.__twintailPlugin__?.getSettings?.() || {};
           const rawFetch = window.__dshOriginalNativeFetch__ || window.fetch;
+          const qEnabled = cfg.enabled ? '1' : '0';
+          const qPlugin = twSettings.pluginEnabled === false ? '0' : '1';
 
-          rawFetch('/api/tavern-helper/settings', {
-            method: 'POST',
+          const res = await rawFetch(`/api/tavern-helper/status?enabled=${qEnabled}&pluginEnabled=${qPlugin}`, {
             credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: cfg.enabled, settings: twSettings }),
-          }).catch(() => {});
-
-          const res = await rawFetch('/api/tavern-helper/status', { credentials: 'include' });
+          });
           if (!res.ok) {
             if (!reportedError) {
               reportedError = true;
