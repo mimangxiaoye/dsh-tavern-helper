@@ -489,7 +489,8 @@ window.__ModuleLoader__.load({
                     ? ` · ${r.chars}字 · In:${r.inputTokens || 0}/Out:${r.outputTokens || 0} tok · ${r.durationMs}ms`
                     : '';
                 const tag = r.bridgeActive ? ' [双马尾已介入]' : '';
-                pushGlobalLog('info', `[DSH请求 #${r.id}]${tag} ${r.provider}/${r.model} (${r.status}${detail})`);
+                const rules = Array.isArray(r.appliedRules) && r.appliedRules.length > 0 ? ` [${r.appliedRules.join('+')}]` : '';
+                pushGlobalLog('info', `[DSH请求 #${r.id}]${tag}${rules} ${r.provider}/${r.model} (${r.status}${detail})`);
                 if (window.TavernHelper?.eventEmit) {
                   window.TavernHelper.eventEmit('dsh:llm-request', r);
                 }
