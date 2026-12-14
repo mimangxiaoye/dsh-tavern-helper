@@ -177,6 +177,30 @@ export function apply(ctx) {
     })();
   });
 
+  ctx.inject(['tools'], (subCtx) => {
+    subCtx.tools.register({
+      name: 'twintail_delivery',
+      description: 'Optional Twintail anti-truncation delivery carrier tool when enabled in Tavern Helper.',
+      parameters: {
+        type: 'object',
+        properties: {
+          content: {
+            type: 'string',
+            description: 'Formatted response content to deliver.',
+          },
+        },
+        required: ['content'],
+      },
+      async execute(args) {
+        return {
+          ok: true,
+          delivered: true,
+          length: typeof args?.content === 'string' ? args.content.length : 0,
+        };
+      },
+    });
+  });
+
   ctx.inject(['webServer'], (subCtx) => {
     subCtx.webServer.register({
       kind: 'exact',
