@@ -914,9 +914,145 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function extractExecutableCodes(rawCode, fileName) {
+      const trimmed = (rawCode || '').trim();
+      if (fileName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          const list = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed.scripts)
+              ? parsed.scripts
+              : [parsed];
+          const codes = [];
+          for (const item of list) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.enabled === false) continue;
+            const body = item.content ?? item.script ?? item.code ?? item.js;
+            if (typeof body === 'string' && body.trim()) {
+              codes.push({ name: item.name || fileName, code: body });
+            }
+          }
+          if (codes.length > 0) return codes;
+        } catch {
+          // fallback to raw JS
+        }
+      }
+      return [{ name: fileName, code: rawCode }];
+    }
+
+    function ensureGlobalShims(appendLog) {
+      const eventListeners = window.__dshTavernEventListeners__ || (window.__dshTavernEventListeners__ = {});
+      const cfg = loadConfig();
+      const variables = {};
+
+      const tavernHelperShim = window.TavernHelper || {
+        getVersion: () => 'dsh-shim-1.1.0',
+        getRepoUrl: () => cfg.repoUrl,
+        getVariables: () => ({ ...variables }),
+        setVariables: (patch) => {
+          Object.assign(variables, patch || {});
+          if (appendLog) appendLog('info', '[TavernHelper.setVariables]', patch);
+        },
+        triggerSlash: async (cmd) => {
+          if (appendLog) appendLog('info', '[triggerSlash]', cmd);
+          return { ok: true, command: cmd };
+        },
+        eventOn: (evt, fn) => {
+          if (!eventListeners[evt]) eventListeners[evt] = [];
+          eventListeners[evt].push(fn);
+        },
+        eventEmit: (evt, ...args) => {
+          (eventListeners[evt] || []).forEach((fn) => {
+            try { fn(...args); } catch (e) { if (appendLog) appendLog('error', e); }
+          });
+        },
+        getChatMessages: () => [],
+        substitudeMacros: (s) => s,
+      };
+
+      const chatCompletionSettings = {
+        chat_completion_source: 'custom',
+        custom_api_format: 'openai',
+        custom_model: 'gemini-4-hydrogen',
+        openai_model: 'gemini-4-hydrogen',
+        google_model: 'gemini-4-hydrogen',
+        claude_model: 'gemini-4-hydrogen',
+        model: 'gemini-4-hydrogen',
+      };
+
+      const sillyTavernShim = window.SillyTavern || {
+        getContext: () => ({
+          chat: [],
+          characters: [],
+          name1: 'User',
+          name2: 'Assistant',
+          mainApi: 'openai',
+          oai_settings: chatCompletionSettings,
+          chatCompletionSettings,
+          eventSource: {
+            on: tavernHelperShim.eventOn,
+            emit: tavernHelperShim.eventEmit,
+          },
+        }),
+      };
+
+      const toastrShim = window.toastr || {
+        info: (msg) => appendLog && appendLog('info', `[toastr.info] ${msg}`),
+        success: (msg) => appendLog && appendLog('info', `[toastr.success] ${msg}`),
+        warning: (msg) => appendLog && appendLog('warn', `[toastr.warning] ${msg}`),
+        error: (msg) => appendLog && appendLog('error', `[toastr.error] ${msg}`),
+      };
+
+      window.TavernHelper = tavernHelperShim;
+      window.SillyTavern = sillyTavernShim;
+      window.toastr = toastrShim;
+      return { tavernHelperShim, sillyTavernShim, toastrShim, eventListeners };
+    }
+
+    function autoBootEnabledScripts() {
+      if (window.__dshTavernAutoBooted__) return;
+      window.__dshTavernAutoBooted__ = true;
+      const cfg = loadConfig();
+      if (!cfg.enabled) return;
+      const scripts = loadScripts();
+      const { tavernHelperShim, sillyTavernShim, toastrShim } = ensureGlobalShims(null);
+      for (const script of scripts) {
+        if (!script || !script.enabled) continue;
+        const targets = extractExecutableCodes(script.code, script.name);
+        for (const target of targets) {
+          try {
+            const fn = new Function(
+              'console',
+              'TavernHelper',
+              'SillyTavern',
+              'triggerSlash',
+              'getVariables',
+              'setVariables',
+              'toastr',
+              `"use strict";\n${target.code}`
+            );
+            fn(
+              console,
+              tavernHelperShim,
+              sillyTavernShim,
+              tavernHelperShim.triggerSlash,
+              tavernHelperShim.getVariables,
+              tavernHelperShim.setVariables,
+              toastrShim
+            );
+          } catch {
+            // errors will be visible when panel runs or in devtools
+          }
+        }
+      }
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
+        setTimeout(autoBootEnabledScripts, 800);
+
         ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register(
             {
