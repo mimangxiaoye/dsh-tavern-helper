@@ -95,6 +95,13 @@ window.__ModuleLoader__.load({
         saveConfig(config);
       }, [config]);
 
+      useEffect(() => {
+        if (!config.enabled) return;
+        scripts.forEach((s) => {
+          if (s.enabled) handleRunScript(s, true);
+        });
+      }, []);
+
       const selectedScript = scripts.find((s) => s.id === selectedId) || null;
 
       function appendLog(level, ...args) {
@@ -131,6 +138,12 @@ window.__ModuleLoader__.load({
             setScripts((prev) => [entry, ...prev]);
             setSelectedId(id);
             appendLog('info', `已导入脚本: ${file.name} (${content.length} 字符)`);
+            if (entry.enabled) {
+              if (!config.enabled) {
+                setConfig((prev) => ({ ...prev, enabled: true }));
+              }
+              handleRunScript(entry, true);
+            }
           };
           reader.readAsText(file, 'utf-8');
         });
