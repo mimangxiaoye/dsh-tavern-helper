@@ -347,7 +347,7 @@ window.__ModuleLoader__.load({
     // Feed real DSH Host request into Twintail Plugin's runHistory ONLY when changed (avoids UI lag)
     function syncDshRequestIntoTwintail(reqEntry) {
       try {
-        const sig = `${reqEntry.status}:${reqEntry.chars}:${reqEntry.outputTokens}`;
+        const sig = `${reqEntry.status}:${reqEntry.chars}:${reqEntry.outputTokens}:${Boolean(reqEntry.toolUsed)}`;
         if (syncedTwintailSnapshot.get(reqEntry.id) === sig) return;
         syncedTwintailSnapshot.set(reqEntry.id, sig);
 
