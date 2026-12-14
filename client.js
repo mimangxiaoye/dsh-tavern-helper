@@ -98,6 +98,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!config.enabled) return;
         let lastSeenId = 0;
+        let reportedError = false;
         const syncHostStatus = async () => {
           try {
             const twSettings = window.__twintailPlugin__?.getSettings?.() || {};
@@ -109,7 +110,13 @@ window.__ModuleLoader__.load({
             }).catch(() => {});
 
             const res = await fetch('/api/tavern-helper/status', { credentials: 'include' });
-            if (!res.ok) return;
+            if (!res.ok) {
+              if (!reportedError) {
+                reportedError = true;
+                appendLog('warn', `[Host同步异常] HTTP ${res.status} ${res.statusText}`);
+              }
+              return;
+            }
             const data = await res.json();
             if (data?.selection?.model && window.SillyTavern) {
               const ctxObj = window.SillyTavern.getContext();
