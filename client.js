@@ -100,7 +100,7 @@ window.__ModuleLoader__.load({
         let lastSeenId = 0;
         const syncHostStatus = async () => {
           try {
-            const res = await fetch('/api/tavern-helper/status');
+            const res = await fetch('/api/tavern-helper/status', { credentials: 'include' });
             if (!res.ok) return;
             const data = await res.json();
             if (data?.selection?.model && window.SillyTavern) {
