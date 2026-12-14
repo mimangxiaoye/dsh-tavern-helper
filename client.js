@@ -396,6 +396,7 @@ window.__ModuleLoader__.load({
           requestTier: 'story',
           tierReason: 'DSH Host 真实请求监控',
           toolName: reqEntry.toolUsed ? 'twintail_delivery' : summary.toolName || '',
+          syntheticHit: Boolean(reqEntry.toolUsed),
           toolUsed: Boolean(reqEntry.toolUsed),
           toolCalled: Boolean(reqEntry.toolUsed),
           toolTransportUsed: Boolean(reqEntry.toolUsed),
