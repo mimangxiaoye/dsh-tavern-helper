@@ -362,6 +362,19 @@ window.__ModuleLoader__.load({
         }
         runtime.lastStoryRun = snap;
         runtime.lastRun = snap;
+        try {
+          localStorage.setItem('twintail-plugin:run-history:v1', JSON.stringify(runtime.runHistory));
+        } catch {
+          // ignore
+        }
+        try {
+          if (typeof tw.getSettings === 'function' && typeof tw.setPerfMode === 'function') {
+            const curPerf = Boolean(tw.getSettings().perfMode);
+            tw.setPerfMode(curPerf, { notify: false });
+          }
+        } catch {
+          // ignore
+        }
       } catch {
         // ignore
       }

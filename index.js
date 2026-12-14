@@ -3,8 +3,8 @@ export function apply(ctx) {
   const recentRequests = [];
   let seq = 0;
   let hostState = {
-    enabled: false,
-    settings: {},
+    enabled: true,
+    settings: { pluginEnabled: true },
   };
 
   // Correct WebAdmission return type: { kind: 'allow' }
