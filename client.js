@@ -116,7 +116,8 @@ window.__ModuleLoader__.load({
               const fresh = data.requests.filter((r) => r.id > lastSeenId).reverse();
               for (const r of fresh) {
                 lastSeenId = Math.max(lastSeenId, r.id);
-                appendLog('info', `[DSH请求 #${r.id}] ${r.provider}/${r.model} (${r.status})`);
+                const detail = r.status === 'done' ? ` · ${r.chars}字 · ${r.durationMs}ms` : '';
+                appendLog('info', `[DSH请求 #${r.id}] ${r.provider}/${r.model} (${r.status}${detail})`);
                 if (window.TavernHelper?.eventEmit) {
                   window.TavernHelper.eventEmit('dsh:llm-request', r);
                 }
@@ -360,6 +361,7 @@ window.__ModuleLoader__.load({
         window.SillyTavern = window.SillyTavern || sillyTavernShim;
         window.toastr = window.toastr || toastrShim;
 
+        const rawFetch = window.fetch;
         const targets = extractExecutableCodes(script.code, script.name);
         for (const target of targets) {
           try {
@@ -382,11 +384,21 @@ window.__ModuleLoader__.load({
               tavernHelperShim.setVariables,
               toastrShim
             );
+            const reportDiagnostics = () => {
+              const fetchHooked = window.fetch !== rawFetch;
+              const eventCount = Object.values(eventListeners).reduce((acc, arr) => acc + arr.length, 0);
+              const hasTwintail = Boolean(window.__twintailPlugin__ || document.getElementById('twintail-floating-fab'));
+              appendLog(
+                'info',
+                `[运行诊断] fetch接管=${fetchHooked ? '是' : '否'} | 事件监听=${eventCount} | 双马尾实例=${hasTwintail ? '已挂载' : '未检测到'}`
+              );
+            };
             if (result && typeof result.then === 'function') {
               result
                 .then((val) => {
                   if (val !== undefined) appendLog('info', '异步返回值:', val);
                   appendLog('info', `✔ 运行完成: ${target.name}`);
+                  reportDiagnostics();
                 })
                 .catch((err) => {
                   appendLog('error', `✖ 异步执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
@@ -394,6 +406,7 @@ window.__ModuleLoader__.load({
             } else {
               if (result !== undefined) appendLog('info', '返回值:', result);
               appendLog('info', `✔ 运行完成: ${target.name}`);
+              reportDiagnostics();
             }
           } catch (err) {
             appendLog('error', `✖ 执行异常 (${target.name}): ${err && err.message ? err.message : String(err)}`);
