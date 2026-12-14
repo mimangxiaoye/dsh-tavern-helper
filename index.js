@@ -42,6 +42,12 @@ export function apply(ctx) {
     })();
   });
 
+  ctx.on('webserver/authorize', (request) => {
+    if (request && request.path === '/api/tavern-helper/status') {
+      return { decision: 'allow' };
+    }
+  });
+
   ctx.inject(['webServer'], (subCtx) => {
     subCtx.webServer.register({
       path: '/api/tavern-helper/status',
