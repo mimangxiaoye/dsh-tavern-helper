@@ -419,6 +419,10 @@ window.__ModuleLoader__.load({
           warning: reqEntry.error || '',
         };
 
+        // 清理旧版本遗留的 10000+ 模拟记录（如 #10016）
+        runtime.runHistory = runtime.runHistory.filter(
+          (r) => r && !(r.id >= 10000 && r.id < 100000)
+        );
         const pos = runtime.runHistory.findIndex((r) => r && r.id === runId);
         if (pos >= 0) {
           runtime.runHistory[pos] = snap;
