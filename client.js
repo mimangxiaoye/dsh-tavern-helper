@@ -31,11 +31,14 @@ window.__ModuleLoader__.load({
     function loadConfig() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY_CONFIG);
-        if (!raw) return { repoUrl: DEFAULT_REPO_URL };
+        if (!raw) return { repoUrl: DEFAULT_REPO_URL, enabled: false };
         const parsed = JSON.parse(raw);
-        return { repoUrl: parsed.repoUrl || DEFAULT_REPO_URL };
+        return {
+          repoUrl: parsed.repoUrl || DEFAULT_REPO_URL,
+          enabled: Boolean(parsed.enabled),
+        };
       } catch {
-        return { repoUrl: DEFAULT_REPO_URL };
+        return { repoUrl: DEFAULT_REPO_URL, enabled: false };
       }
     }
 
@@ -91,42 +94,6 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         saveConfig(config);
       }, [config]);
-
-      useEffect(() => {
-        let timer = null;
-        let lastSeenId = 0;
-        const syncHostStatus = async () => {
-          try {
-            const res = await fetch('/api/tavern-helper/status');
-            if (!res.ok) return;
-            const data = await res.json();
-            if (data?.selection?.model && window.SillyTavern) {
-              const ctxObj = window.SillyTavern.getContext();
-              if (ctxObj?.chatCompletionSettings) {
-                ctxObj.chatCompletionSettings.model = data.selection.model;
-                ctxObj.chatCompletionSettings.custom_model = data.selection.model;
-                ctxObj.chatCompletionSettings.openai_model = data.selection.model;
-                ctxObj.chatCompletionSettings.google_model = data.selection.model;
-              }
-            }
-            if (Array.isArray(data?.requests)) {
-              const fresh = data.requests.filter((r) => r.id > lastSeenId).reverse();
-              for (const r of fresh) {
-                lastSeenId = Math.max(lastSeenId, r.id);
-                appendLog('info', `[DSH请求 #${r.id}] ${r.provider}/${r.model} (${r.status})`);
-                if (window.TavernHelper?.eventEmit) {
-                  window.TavernHelper.eventEmit('dsh:llm-request', r);
-                }
-              }
-            }
-          } catch {
-            // ignore polling errors
-          }
-        };
-        syncHostStatus();
-        timer = setInterval(syncHostStatus, 3000);
-        return () => clearInterval(timer);
-      }, []);
 
       const selectedScript = scripts.find((s) => s.id === selectedId) || null;
 
@@ -240,6 +207,10 @@ window.__ModuleLoader__.load({
 
       function handleRunScript(script) {
         if (!script) return;
+        if (!config.enabled) {
+          appendLog('warn', '酒馆助手总开关已关闭，请先点击右上角“总开关”开启后再运行脚本。');
+          return;
+        }
         appendLog('info', `▶ 开始运行: ${script.name}`);
 
         const sandboxConsole = {
@@ -431,6 +402,22 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                style: {
+                  ...btnStyle(config.enabled),
+                  background: config.enabled ? '#16a34a' : 'transparent',
+                },
+                onClick: () => {
+                  const next = !config.enabled;
+                  setConfig({ ...config, enabled: next });
+                  appendLog(next ? 'info' : 'warn', next ? '已开启酒馆助手脚本运行' : '已关闭酒馆助手脚本运行');
+                },
+              },
+              config.enabled ? '总开关：已开启' : '总开关：已关闭'
+            ),
             h('input', {
               ref: fileInputRef,
               type: 'file',
