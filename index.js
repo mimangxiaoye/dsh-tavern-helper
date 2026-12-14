@@ -52,6 +52,13 @@ export function apply(ctx) {
       applied.push('防截断引导');
     }
 
+    if (s.toolTransport !== false) {
+      additions.push(
+        '<tool_delivery_directive>For final text delivery, invoke the `twintail_delivery` tool with your formatted response content.</tool_delivery_directive>'
+      );
+      applied.push('工具抗截断');
+    }
+
     if (additions.length > 0 && result && Array.isArray(result.sections)) {
       result.sections.push({
         name: 'tavern-helper-twintail',
@@ -129,6 +136,7 @@ export function apply(ctx) {
       messageCount,
       sampleMessages,
       appliedRules: bridgeActive ? lastAppliedRules.slice() : [],
+      toolUsed: false,
       status: 'running',
       startedAt,
       firstByteMs: null,
@@ -157,6 +165,7 @@ export function apply(ctx) {
             entry.reasoningChars += chunk.text.length;
           } else if (chunk && chunk.type === 'tool-call-delta' && typeof chunk.argumentsDelta === 'string') {
             entry.chars += chunk.argumentsDelta.length;
+            if (!entry.toolUsed) entry.toolUsed = true;
           } else if (chunk && chunk.type === 'usage' && chunk.usage) {
             entry.inputTokens = chunk.usage.inputTokens || entry.inputTokens;
             entry.outputTokens = chunk.usage.outputTokens || entry.outputTokens;
