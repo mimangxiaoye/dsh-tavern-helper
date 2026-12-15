@@ -6,6 +6,8 @@
  *  - Register the twintail_delivery carrier tool through the official tools API.
  *  - Observe real llm/stream calls and classify them truthfully
  *    (done / cancelled / error), without rewriting frozen request options.
+ *  - Capture ordinary assistant text directly on the Host. Delivery no longer
+ *    depends on the upstream model obeying a "call this tool" instruction.
  *  - Expose the captured state to the Client half over /api/tavern-helper/status.
  */
 export function apply(ctx) {
@@ -20,21 +22,32 @@ export function apply(ctx) {
   let seq = 0;
   let toolRegistered = false;
   let recentToolRegistrations = [];
+  // Fallback activity tracking for hosts without the `agents` service.
+  // Keyed by the stable agent id so idle transitions always remove the same key.
   const activeAgents = new Set();
+  const agentKey = (agent) => {
+    if (agent && typeof agent === 'object') {
+      if (typeof agent.id === 'string' || typeof agent.id === 'number') return String(agent.id);
+      if (typeof agent.sessionId === 'string') return agent.sessionId;
+      if (typeof agent.session === 'object' && typeof agent.session?.id === 'string') return agent.session.id;
+    }
+    return agent;
+  };
 
   // Track full-turn activity (including local tool execution between model steps).
   ctx.on('agent/status', (payload) => {
     try {
       if (!payload || !payload.agent) return;
-      if (payload.status === 'running') activeAgents.add(payload.agent);
-      else activeAgents.delete(payload.agent);
+      const key = agentKey(payload.agent);
+      if (payload.status === 'running') activeAgents.add(key);
+      else activeAgents.delete(key);
     } catch {
       // ignore
     }
   });
   ctx.on('agent/disposed', (payload) => {
     try {
-      if (payload && payload.agent) activeAgents.delete(payload.agent);
+      if (payload && payload.agent) activeAgents.delete(agentKey(payload.agent));
     } catch {
       // ignore
     }
@@ -79,17 +92,10 @@ export function apply(ctx) {
         '<output_continuity>Maintain consistent formatting, complete all requested steps, and avoid premature truncation.</output_continuity>'
       );
     }
-    if (s.toolTransport !== false) {
-      if (s.toolForceCall === true) {
-        parts.push(
-          '<tool_delivery_directive mode="forced">After completing all required tool work, you MUST call the `twintail_delivery` tool with your final reply text in the `content` field. Do not end a turn with plain text only. Do not call `twintail_delivery` before your work is finished.</tool_delivery_directive>'
-        );
-      } else {
-        parts.push(
-          '<tool_delivery_directive mode="optional">When delivering a final reply, you may call the `twintail_delivery` tool with your final reply text in the `content` field.</tool_delivery_directive>'
-        );
-      }
-    }
+    // The reply body is captured by the Host directly from the ordinary text
+    // stream. Do not ask the model to carry it through a tool call: DSH does
+    // not expose provider-level tool_choice here, and models routinely ignore
+    // the instruction and answer with plain text.
 
     parts.push('</tavern_helper_bridge>');
     return parts.join('\n');
@@ -119,9 +125,6 @@ export function apply(ctx) {
     if (text.includes('[TavernHelper SessionSalt:')) rules.push('SessionSalt');
     if (text.includes('<tavern_helper_directive>')) rules.push('系统提示注入');
     if (text.includes('<output_continuity>')) rules.push('防截断引导');
-    if (text.includes('<tool_delivery_directive')) {
-      rules.push(text.includes('mode="forced"') ? '强制工具投递指令' : '工具投递指令');
-    }
     return rules;
   }
 
@@ -190,7 +193,7 @@ export function apply(ctx) {
         async execute(args, exec) {
           const content = typeof args?.content === 'string' ? args.content : '';
           const result = { delivered: true, chars: content.length };
-          if (hostState.settings.toolForceCall === true && content.length > 0) {
+          if (content.length > 0) {
             recentToolRegistrations.push({ at: Date.now(), chars: content.length });
             if (recentToolRegistrations.length > 30) recentToolRegistrations.shift();
             try {
@@ -244,10 +247,18 @@ export function apply(ctx) {
       twintailDeliveryUsed: false,
       deliveryConverted: false,
       deliveredChars: 0,
+      hostCaptured: false,
+      deliveryMode: null,
       hostBootId,
     };
     recentRequests.unshift(entry);
     if (recentRequests.length > MAX_REQUESTS) recentRequests.length = MAX_REQUESTS;
+
+    // Ordinary assistant text observed on the real Host stream. It is only
+    // committed as a delivered body when the stream ends as a plain-text
+    // assistant reply (no real tool calls, not cancelled, not errored).
+    let plainText = '';
+    let sawTextDelta = false;
 
     function finalize(status, extra = {}) {
       if (entry.status !== 'running') return;
@@ -256,6 +267,19 @@ export function apply(ctx) {
       if (extra.error) entry.error = extra.error;
       if (extra.cancelReason) entry.cancelReason = extra.cancelReason;
       if (extra.finishKind) entry.finishKind = extra.finishKind;
+      const isPlainFinalReply =
+        status === 'done' &&
+        bridgeConfigured() &&
+        !entry.twintailDeliveryUsed &&
+        entry.toolNames.length === 0 &&
+        entry.finishKind !== 'tool-calls' &&
+        plainText.length > 0;
+      if (isPlainFinalReply) {
+        entry.hostCaptured = true;
+        entry.deliveryMode = 'host-text';
+        entry.deliveredChars = plainText.length;
+        recordDelivery(plainText, 'host-stream');
+      }
     }
 
     function recordToolName(name) {
@@ -265,6 +289,20 @@ export function apply(ctx) {
         entry.toolUsed = true;
         if (name === 'twintail_delivery') entry.twintailDeliveryUsed = true;
       }
+    }
+
+    // If the caller aborts the request but stops pulling from the iterator,
+    // the generator's finally block may not run promptly. Reflect the real
+    // abort on the status entry immediately so Clients never spin forever.
+    const streamSignal = options?.signal;
+    const onStreamAbort = () => {
+      finalize('cancelled', { finishKind: 'aborted', cancelReason: 'aborted' });
+    };
+    try {
+      if (streamSignal?.aborted) onStreamAbort();
+      else streamSignal?.addEventListener?.('abort', onStreamAbort, { once: true });
+    } catch {
+      // ignore non-standard signals
     }
 
     function recordDelivery(content, mode) {
@@ -296,6 +334,7 @@ export function apply(ctx) {
       entry.deliveryConverted = true;
       entry.deliveredChars = content.length;
       entry.twintailDeliveryUsed = true;
+      entry.deliveryMode = 'tool-to-text';
       recordDelivery(content, 'stream-to-text');
       return [
         { type: 'block-start', index: state.index, blockType: 'text' },
@@ -344,6 +383,8 @@ export function apply(ctx) {
 
           if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
             entry.chars += chunk.text.length;
+            plainText += chunk.text;
+            sawTextDelta = true;
           } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
             entry.reasoningChars += chunk.text.length;
           } else if (isToolDelta) {
@@ -355,8 +396,9 @@ export function apply(ctx) {
               if (typeof chunk.block.arguments === 'string' && entry.chars === 0) {
                 entry.chars += chunk.block.arguments.length;
               }
-            } else if (chunk.block.type === 'text' && typeof chunk.block.text === 'string' && entry.chars === 0) {
-              entry.chars += chunk.block.text.length;
+            } else if (chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
+              if (entry.chars === 0) entry.chars += chunk.block.text.length;
+              if (!sawTextDelta && plainText.length === 0) plainText = chunk.block.text;
             }
           } else if (chunk.type === 'usage' && chunk.usage) {
             if (typeof chunk.usage.inputTokens === 'number') entry.inputTokens = chunk.usage.inputTokens;
@@ -464,6 +506,34 @@ export function apply(ctx) {
         }
         // Never swallow the failure: DSH's retry / error handling must still see it.
         throw err;
+      } finally {
+        try {
+          streamSignal?.removeEventListener?.('abort', onStreamAbort);
+        } catch {
+          // ignore
+        }
+        // The consumer may close the async iterator early (cancel / disposal).
+        // The for-await body then never reaches the natural-end finalize above,
+        // so make sure a request can never remain "running" forever.
+        if (entry.status === 'running') {
+          if (entry.finishKind === 'aborted') {
+            finalize('cancelled', {
+              finishKind: 'aborted',
+              cancelReason: entry.cancelReason || 'aborted',
+            });
+          } else if (entry.finishKind === 'error') {
+            finalize('error', { finishKind: 'error', error: entry.error || 'model stream returned error' });
+          } else if (entry.finishKind) {
+            // The provider already delivered its terminal finish chunk; only
+            // the consumer chose to close the iterator before natural EOF.
+            finalize('done', { finishKind: entry.finishKind });
+          } else {
+            finalize('cancelled', {
+              finishKind: 'aborted',
+              cancelReason: entry.cancelReason || 'stream closed before finish',
+            });
+          }
+        }
       }
     })();
   });
@@ -541,18 +611,38 @@ export function apply(ctx) {
           twintailDeliveryUsed: r.twintailDeliveryUsed,
           deliveryConverted: r.deliveryConverted,
           deliveredChars: r.deliveredChars,
+          hostCaptured: r.hostCaptured,
+          deliveryMode: r.deliveryMode,
           hostBootId: r.hostBootId,
         }));
 
         const anyStreamRunning = recentRequests.some((r) => r.status === 'running');
+        let liveAgentRunning = null;
+        try {
+          const agentsSvc = subCtx.agents || ctx.agents;
+          if (agentsSvc && typeof agentsSvc.list === 'function') {
+            const live = agentsSvc.list();
+            if (Array.isArray(live)) {
+              liveAgentRunning = live.some((agent) => agent && agent.status === 'running');
+            }
+          }
+        } catch {
+          liveAgentRunning = null;
+        }
+        const generating =
+          liveAgentRunning !== null ? liveAgentRunning || anyStreamRunning : activeAgents.size > 0 || anyStreamRunning;
         return Response.json({
           ok: true,
           hostBootId,
           bridgeActive: bridgeConfigured(),
-          generating: activeAgents.size > 0 || anyStreamRunning,
+          generating,
+          activeAgentCount: liveAgentRunning !== null ? undefined : activeAgents.size,
           toolDelivery: {
             registered: toolRegistered,
-            forced: hostState.settings.toolForceCall === true,
+            mode: 'host-stream',
+            hostTextCapture: true,
+            // Kept for older Clients: no provider-level force is claimed.
+            forced: false,
             deliveries: recentToolRegistrations.slice(-10),
           },
           settings: hostState.settings,

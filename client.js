@@ -432,7 +432,7 @@ window.__ModuleLoader__.load({
       try {
         if (!reqEntry || reqEntry.status === 'running') return false;
         const snapshotKey = `${reqEntry.hostBootId || 'boot'}:${reqEntry.id}`;
-        const sig = `${reqEntry.status}:${reqEntry.finishKind || ''}:${reqEntry.chars || 0}:${reqEntry.deliveredChars || 0}:${reqEntry.outputTokens || 0}:${Boolean(reqEntry.twintailDeliveryUsed)}:${Boolean(reqEntry.deliveryConverted)}`;
+        const sig = `${reqEntry.status}:${reqEntry.finishKind || ''}:${reqEntry.chars || 0}:${reqEntry.deliveredChars || 0}:${reqEntry.outputTokens || 0}:${Boolean(reqEntry.twintailDeliveryUsed)}:${Boolean(reqEntry.deliveryConverted)}:${Boolean(reqEntry.hostCaptured)}:${reqEntry.deliveryMode || ''}`;
         if (syncedTwintailSnapshot.get(snapshotKey) === sig) return false;
 
         const runtime = getTwintailRuntime();
@@ -446,11 +446,11 @@ window.__ModuleLoader__.load({
         const cancelled = reqEntry.status === 'cancelled';
         const isErr = reqEntry.status === 'error';
         const applied = Array.isArray(reqEntry.appliedRules) ? reqEntry.appliedRules : [];
-        const toolDirective = applied.some((r) => String(r).includes('工具投递指令'));
-        const toolForceApplied = applied.includes('强制工具投递指令');
         const deliveryUsed = Boolean(reqEntry.twintailDeliveryUsed);
         const deliveryConverted = Boolean(reqEntry.deliveryConverted);
-        const chars = Number(deliveryConverted ? reqEntry.deliveredChars : reqEntry.chars) || 0;
+        const hostCaptured = Boolean(reqEntry.hostCaptured);
+        const bodyDelivered = deliveryConverted || hostCaptured;
+        const chars = Number(bodyDelivered ? reqEntry.deliveredChars : reqEntry.chars) || 0;
         const actualOut = typeof reqEntry.outputTokens === 'number' && reqEntry.outputTokens > 0 ? reqEntry.outputTokens : null;
         const actualIn = typeof reqEntry.inputTokens === 'number' && reqEntry.inputTokens > 0 ? reqEntry.inputTokens : null;
         const firstMs = typeof reqEntry.firstByteMs === 'number' ? reqEntry.firstByteMs : null;
@@ -469,12 +469,18 @@ window.__ModuleLoader__.load({
           detectedModel: reqEntry.model || 'unknown',
           channel: `${reqEntry.provider || 'dsh'}:${reqEntry.model || 'unknown'}`,
           // Output/tool flags mirror what was actually present in this request.
-          outputMode: toolDirective ? 'tool' : 'none',
+          // Ordinary replies are captured by the DSH Host from the real text
+          // stream; they are NOT reported as an upstream carrier-tool hit.
+          outputMode: deliveryUsed ? 'tool' : 'plain',
           syntheticHit: deliveryUsed,
-          toolForceApplied,
+          toolForceApplied: false,
           toolName: deliveryUsed ? 'twintail_delivery' : '',
           toolTransportUsed: deliveryUsed,
           deliveryConverted,
+          hostCaptured,
+          deliveryMode:
+            reqEntry.deliveryMode ||
+            (hostCaptured ? 'host-text' : deliveryConverted ? 'tool-to-text' : deliveryUsed ? 'tool' : 'plain'),
           toolInputTransport: false,
           toolWorldTransport: false,
           routingLevelApplied: 'off',
@@ -501,6 +507,7 @@ window.__ModuleLoader__.load({
           endedCleanly: completed,
           streamed: true,
           finishReasons: reqEntry.finishKind ? [reqEntry.finishKind] : undefined,
+          prepNotes: hostCaptured ? ['DSH Host 直采正文（不依赖上游调用工具）'] : undefined,
           warning: '',
           error: isErr ? reqEntry.error || '请求失败' : undefined,
           errorMessage: cancelled
@@ -564,23 +571,137 @@ window.__ModuleLoader__.load({
           clearTimeout(twintailSpinDoneTimer);
           twintailSpinDoneTimer = null;
         }
-        if (runtime && runtime.launcherGen !== 'running') runtime.launcherGen = 'running';
-        if (btn && btn.dataset.gen !== 'running') {
-          btn.dataset.gen = 'running';
-          btn.dataset.alert = '0';
-          btn.title = '正在生成… · 双马尾插件';
-        }
         twintailWasRunning = true;
+        if ((runtime && runtime.launcherGen !== 'running') || (btn && btn.dataset && btn.dataset.gen !== 'running')) {
+          setTwintailLauncherGen('running');
+        }
         return;
       }
-      if (!twintailWasRunning) return;
+      // Stop the ring whenever ANY running signal is still present, including
+      // Twintail's own runtime field or a DOM dataset left over by an older build.
+      const stillRunning =
+        twintailWasRunning ||
+        runtime?.launcherGen === 'running' ||
+        Boolean(btn && btn.dataset && btn.dataset.gen === 'running');
+      if (!stillRunning) return;
       twintailWasRunning = false;
       setTwintailLauncherGen('done');
       if (twintailSpinDoneTimer) clearTimeout(twintailSpinDoneTimer);
       twintailSpinDoneTimer = setTimeout(() => {
         twintailSpinDoneTimer = null;
-        if (!twintailWasRunning) setTwintailLauncherGen('idle');
+        if (twintailWasRunning) return;
+        const rt = getTwintailRuntime();
+        if (rt) rt.launcherGen = 'idle';
+        const fab = rt?.launcher || document.getElementById('twintail-floating-fab');
+        if (fab && fab.dataset) fab.dataset.gen = 'idle';
       }, 800);
+    }
+
+    function stopBackgroundHostSync() {
+      if (window.__dshTavernHostSyncTimer__) {
+        clearInterval(window.__dshTavernHostSyncTimer__);
+        window.__dshTavernHostSyncTimer__ = null;
+      }
+    }
+
+    // Fully unload the Twintail runtime that this page launched. Twintail's
+    // native master switch is only a 0-cost passthrough mode (the floating
+    // ball stays mounted); our "总开关" promises a real stop, so call its
+    // public dispose() API and remove the available UI.
+    function stopTwintailRuntime(reason = 'tavern-helper-disabled') {
+      if (twintailSpinDoneTimer) {
+        clearTimeout(twintailSpinDoneTimer);
+        twintailSpinDoneTimer = null;
+      }
+      twintailWasRunning = false;
+      if (window.__dshTavernDisposeRetryTimer__) {
+        clearInterval(window.__dshTavernDisposeRetryTimer__);
+        window.__dshTavernDisposeRetryTimer__ = null;
+      }
+      const tryDispose = () => {
+        const tw = window.__twintailPlugin__;
+        if (!tw || typeof tw.dispose !== 'function') return false;
+        try {
+          tw.dispose(reason);
+        } catch (err) {
+          pushGlobalLog('warn', `[双马尾卸载异常] ${err && err.message ? err.message : String(err)}`);
+        }
+        return true;
+      };
+      const removeLeftoverUi = () => {
+        for (const id of ['twintail-floating-fab-menu', 'twintail-console-panel', 'twintail-floating-fab', 'twintail-console-style']) {
+          const node = document.getElementById(id);
+          if (node) node.remove();
+        }
+      };
+      if (!tryDispose()) {
+        // The script initializes in a setTimeout(0); wait briefly for its API
+        // in case the master switch was clicked immediately after launch.
+        let attempts = 0;
+        const retry = setInterval(() => {
+          attempts += 1;
+          // Re-enabled before the pending init completed: keep the new runtime.
+          if (loadConfig().enabled) {
+            clearInterval(retry);
+            if (window.__dshTavernDisposeRetryTimer__ === retry) window.__dshTavernDisposeRetryTimer__ = null;
+            return;
+          }
+          if (tryDispose() || attempts >= 100) {
+            clearInterval(retry);
+            if (window.__dshTavernDisposeRetryTimer__ === retry) window.__dshTavernDisposeRetryTimer__ = null;
+            if (!loadConfig().enabled) removeLeftoverUi();
+          }
+        }, 50);
+        window.__dshTavernDisposeRetryTimer__ = retry;
+      } else {
+        removeLeftoverUi();
+      }
+      const styleEl = document.getElementById('dsh-twintail-perf-copy-style');
+      if (styleEl) styleEl.remove();
+      try {
+        window.__twintailPlugin_loaded__ = false;
+      } catch {
+        // ignore read-only host globals
+      }
+    }
+
+    function setHostBridgeEnabled(enabled) {
+      try {
+        const rawFetch = window.__dshOriginalNativeFetch__ || window.fetch;
+        rawFetch(`/api/tavern-helper/status?enabled=${enabled ? '1' : '0'}`, { credentials: 'include' }).catch(() => {});
+      } catch {
+        // ignore transport failures; the next start sends enabled=1 again
+      }
+    }
+
+    function startTavernRuntime(scriptsToRun) {
+      ensureGlobalShims();
+      injectTwintailEnhancementStyle(loadConfig().perfBoost);
+      twintailWasRunning = false;
+      if (window.__dshTavernDisposeRetryTimer__) {
+        clearInterval(window.__dshTavernDisposeRetryTimer__);
+        window.__dshTavernDisposeRetryTimer__ = null;
+      }
+      startBackgroundHostSync();
+      if (Array.isArray(scriptsToRun)) {
+        for (const script of scriptsToRun) {
+          if (script && script.enabled) executeScriptEntry(script, true);
+        }
+      }
+    }
+
+    function stopTavernRuntime() {
+      stopBackgroundHostSync();
+      const runtime = getTwintailRuntime();
+      if (runtime) runtime.launcherGen = 'idle';
+      syncTwintailGenerating(false);
+      twintailWasRunning = false;
+      if (twintailSpinDoneTimer) {
+        clearTimeout(twintailSpinDoneTimer);
+        twintailSpinDoneTimer = null;
+      }
+      stopTwintailRuntime('tavern-helper-disabled');
+      setHostBridgeEnabled(false);
     }
 
     function startBackgroundHostSync() {
@@ -613,6 +734,7 @@ window.__ModuleLoader__.load({
             credentials: 'include',
           });
           if (!res.ok) {
+            syncTwintailGenerating(false);
             if (!reportedError) {
               reportedError = true;
               pushGlobalLog('warn', `[Host同步异常] HTTP ${res.status} ${res.statusText}`);
@@ -629,9 +751,12 @@ window.__ModuleLoader__.load({
           if (data?.hostBootId && data.hostBootId !== lastBootId) {
             lastBootId = data.hostBootId;
             const delivery = data.toolDelivery || {};
+            const deliveryLabel = delivery.hostTextCapture
+              ? 'Host 直采正文（无需上游调用工具）'
+              : `强制投递=${delivery.forced ? '开' : '关'}`;
             pushGlobalLog(
               'info',
-              `[Host连接] 已连接 Host (${data.hostBootId})，载体工具=${delivery.registered ? '已注册' : '未注册'}，强制投递=${delivery.forced ? '开' : '关'}`
+              `[Host连接] 已连接 Host (${data.hostBootId})，载体工具=${delivery.registered ? '已注册' : '未注册'}，${deliveryLabel}`
             );
           }
 
@@ -661,10 +786,12 @@ window.__ModuleLoader__.load({
                 const rules = Array.isArray(r.appliedRules) && r.appliedRules.length > 0 ? ` [${r.appliedRules.join('+')}]` : '';
                 const tag = r.bridgeActive ? ' [双马尾已介入]' : '';
                 const tok = `In:${r.inputTokens || 0}/Out:${r.outputTokens || 0} tok`;
-                const shownChars = r.deliveryConverted ? r.deliveredChars || 0 : r.chars || 0;
+                const bodyDelivered = r.deliveryConverted || r.hostCaptured;
+                const shownChars = bodyDelivered ? r.deliveredChars || 0 : r.chars || 0;
+                const deliveryTag = r.deliveryConverted ? '（载体工具已转正文）' : r.hostCaptured ? '（Host直采正文）' : '';
                 const detail =
                   r.status === 'done'
-                    ? ` · ${shownChars}字${r.deliveryConverted ? '（已转正文）' : ''} · ${tok} · ${r.durationMs || 0}ms`
+                    ? ` · ${shownChars}字${deliveryTag} · ${tok} · ${r.durationMs || 0}ms`
                     : r.status === 'cancelled'
                       ? ` · ${r.durationMs || 0}ms · 已取消${r.partialChars ? `（部分输出 ${r.partialChars} 字）` : ''}${r.cancelReason ? ` · ${r.cancelReason}` : ''}`
                       : r.status === 'error'
@@ -679,6 +806,7 @@ window.__ModuleLoader__.load({
             }
           }
         } catch (err) {
+          syncTwintailGenerating(false);
           if (!reportedError) {
             reportedError = true;
             pushGlobalLog('warn', `[Host同步异常] ${err && err.message ? err.message : String(err)}`);
@@ -696,16 +824,15 @@ window.__ModuleLoader__.load({
       window.__dshTavernAutoBooted__ = true;
       ensureGlobalShims();
       const cfg = loadConfig();
+      if (!cfg.enabled) {
+        setHostBridgeEnabled(false);
+        return;
+      }
       injectTwintailEnhancementStyle(cfg.perfBoost);
       startBackgroundHostSync();
-
-      if (cfg.enabled) {
-        const scripts = loadScripts();
-        for (const script of scripts) {
-          if (script && script.enabled) {
-            executeScriptEntry(script, true);
-          }
-        }
+      const scripts = loadScripts();
+      for (const script of scripts) {
+        if (script && script.enabled) executeScriptEntry(script, true);
       }
       // Twintail initializes its history when the script executes; clean old
       // mislabelled bridge records right after that.
@@ -786,9 +913,13 @@ window.__ModuleLoader__.load({
             pushGlobalLog('info', `已导入脚本: ${file.name} (${content.length} 字符)`);
             if (entry.enabled) {
               if (!config.enabled) {
-                setConfig((prev) => ({ ...prev, enabled: true }));
+                const nextCfg = { ...config, enabled: true };
+                setConfig(nextCfg);
+                saveConfig(nextCfg);
+                startTavernRuntime(scripts.filter((s) => s && s.enabled).concat(entry));
+              } else {
+                executeScriptEntry(entry, true);
               }
-              executeScriptEntry(entry, true);
             }
           };
           reader.readAsText(file, 'utf-8');
@@ -811,7 +942,14 @@ window.__ModuleLoader__.load({
         setShowNewModal(false);
         setNewName('');
         pushGlobalLog('info', `已新建脚本: ${trimmed}`);
-        executeScriptEntry(entry, true);
+        if (!config.enabled) {
+          const nextCfg = { ...config, enabled: true };
+          setConfig(nextCfg);
+          saveConfig(nextCfg);
+          startTavernRuntime(scripts.filter((s) => s && s.enabled).concat(entry));
+        } else {
+          executeScriptEntry(entry, true);
+        }
       }
 
       function handleToggleScript(id) {
@@ -822,9 +960,13 @@ window.__ModuleLoader__.load({
         setScripts((prev) => prev.map((s) => (s.id === id ? updated : s)));
         if (nextEnabled) {
           if (!config.enabled) {
-            setConfig((prev) => ({ ...prev, enabled: true }));
+            const nextCfg = { ...config, enabled: true };
+            setConfig(nextCfg);
+            saveConfig(nextCfg);
+            startTavernRuntime(scripts.filter((s) => s && s.enabled && s.id !== id).concat(updated));
+          } else {
+            executeScriptEntry(updated, true);
           }
-          executeScriptEntry(updated, true);
         } else {
           pushGlobalLog('warn', `⏹ 已禁用脚本: ${target.name}`);
         }
@@ -921,13 +1063,17 @@ window.__ModuleLoader__.load({
                   const nextCfg = { ...config, enabled: next };
                   setConfig(nextCfg);
                   saveConfig(nextCfg);
-                  pushGlobalLog(next ? 'info' : 'warn', next ? '已开启酒馆助手脚本运行' : '已关闭酒馆助手脚本运行');
                   if (next) {
-                    scripts.forEach((s) => {
-                      if (s.enabled) executeScriptEntry(s, true);
-                    });
+                    startTavernRuntime(scripts.filter((s) => s && s.enabled));
+                    pushGlobalLog('info', '已开启酒馆助手：Host 桥接与双马尾插件已启动');
+                  } else {
+                    stopTavernRuntime();
+                    pushGlobalLog('warn', '已关闭酒馆助手：双马尾插件已卸载，悬浮球与面板已移除');
                   }
                 },
+                title: config.enabled
+                  ? '点击后真正停止并卸载双马尾插件，移除悬浮球和面板'
+                  : '点击后重新启动 Host 桥接并加载已启用的脚本',
               },
               config.enabled ? '总开关：已开启' : '总开关：已关闭'
             ),
