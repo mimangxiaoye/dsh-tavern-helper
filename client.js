@@ -36,11 +36,25 @@ window.__ModuleLoader__.load({
           box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35) !important;
           will-change: auto !important;
         }
-        #twintail-floating-fab {
-          box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
-        }
         `
         : '';
+
+      // Keep the launcher visually transparent (no rectangular white halo behind
+      // the transparent avatar) and let the generation ring spin even in perf mode.
+      const fabCss = `
+        #twintail-floating-fab {
+          background: transparent !important;
+          background-color: transparent !important;
+          box-shadow: none !important;
+          border: 0 !important;
+          border-radius: 0 !important;
+        }
+        #twintail-floating-fab[data-gen="running"] .ufi-fab-ring {
+          opacity: 1 !important;
+          animation: ufiFabSpin 1.1s linear infinite !important;
+          will-change: transform !important;
+        }
+      `;
 
       el.textContent = `
         /* 允许直接选中并复制双马尾日志内容 */
@@ -56,6 +70,7 @@ window.__ModuleLoader__.load({
           -webkit-user-select: none !important;
         }
         ${perfCss}
+        ${fabCss}
       `;
     }
 
@@ -393,8 +408,7 @@ window.__ModuleLoader__.load({
       return before - runtime.runHistory.length;
     }
 
-    function cleanupTwintailHistoryOnBoot() {
-      const runtime = getTwintailRuntime();
+    function cleanupTwintailHistoryOnBoot() {      const runtime = getTwintailRuntime();
       if (!runtime) return;
       const removed = purgeLegacyDshHistory(runtime);
       if (removed > 0) {
@@ -418,7 +432,7 @@ window.__ModuleLoader__.load({
       try {
         if (!reqEntry || reqEntry.status === 'running') return false;
         const snapshotKey = `${reqEntry.hostBootId || 'boot'}:${reqEntry.id}`;
-        const sig = `${reqEntry.status}:${reqEntry.finishKind || ''}:${reqEntry.chars || 0}:${reqEntry.outputTokens || 0}:${Boolean(reqEntry.twintailDeliveryUsed)}`;
+        const sig = `${reqEntry.status}:${reqEntry.finishKind || ''}:${reqEntry.chars || 0}:${reqEntry.deliveredChars || 0}:${reqEntry.outputTokens || 0}:${Boolean(reqEntry.twintailDeliveryUsed)}:${Boolean(reqEntry.deliveryConverted)}`;
         if (syncedTwintailSnapshot.get(snapshotKey) === sig) return false;
 
         const runtime = getTwintailRuntime();
@@ -435,7 +449,8 @@ window.__ModuleLoader__.load({
         const toolDirective = applied.some((r) => String(r).includes('工具投递指令'));
         const toolForceApplied = applied.includes('强制工具投递指令');
         const deliveryUsed = Boolean(reqEntry.twintailDeliveryUsed);
-        const chars = Number(reqEntry.chars) || 0;
+        const deliveryConverted = Boolean(reqEntry.deliveryConverted);
+        const chars = Number(deliveryConverted ? reqEntry.deliveredChars : reqEntry.chars) || 0;
         const actualOut = typeof reqEntry.outputTokens === 'number' && reqEntry.outputTokens > 0 ? reqEntry.outputTokens : null;
         const actualIn = typeof reqEntry.inputTokens === 'number' && reqEntry.inputTokens > 0 ? reqEntry.inputTokens : null;
         const firstMs = typeof reqEntry.firstByteMs === 'number' ? reqEntry.firstByteMs : null;
@@ -459,6 +474,7 @@ window.__ModuleLoader__.load({
           toolForceApplied,
           toolName: deliveryUsed ? 'twintail_delivery' : '',
           toolTransportUsed: deliveryUsed,
+          deliveryConverted,
           toolInputTransport: false,
           toolWorldTransport: false,
           routingLevelApplied: 'off',
@@ -523,6 +539,50 @@ window.__ModuleLoader__.load({
       }
     }
 
+    let twintailSpinDoneTimer = null;
+    let twintailWasRunning = false;
+
+    function setTwintailLauncherGen(gen) {
+      const runtime = getTwintailRuntime();
+      if (runtime) runtime.launcherGen = gen;
+      const btn = runtime?.launcher || document.getElementById('twintail-floating-fab');
+      if (btn && btn.dataset) {
+        btn.dataset.gen = gen;
+        if (gen === 'running') {
+          btn.dataset.alert = '0';
+          btn.title = '正在生成… · 双马尾插件';
+        }
+      }
+    }
+
+    function syncTwintailGenerating(isRunning) {
+      const runtime = getTwintailRuntime();
+      const btn = runtime?.launcher || document.getElementById('twintail-floating-fab');
+      if (!runtime && !btn) return;
+      if (isRunning) {
+        if (twintailSpinDoneTimer) {
+          clearTimeout(twintailSpinDoneTimer);
+          twintailSpinDoneTimer = null;
+        }
+        if (runtime && runtime.launcherGen !== 'running') runtime.launcherGen = 'running';
+        if (btn && btn.dataset.gen !== 'running') {
+          btn.dataset.gen = 'running';
+          btn.dataset.alert = '0';
+          btn.title = '正在生成… · 双马尾插件';
+        }
+        twintailWasRunning = true;
+        return;
+      }
+      if (!twintailWasRunning) return;
+      twintailWasRunning = false;
+      setTwintailLauncherGen('done');
+      if (twintailSpinDoneTimer) clearTimeout(twintailSpinDoneTimer);
+      twintailSpinDoneTimer = setTimeout(() => {
+        twintailSpinDoneTimer = null;
+        if (!twintailWasRunning) setTwintailLauncherGen('idle');
+      }, 800);
+    }
+
     function startBackgroundHostSync() {
       if (window.__dshTavernHostSyncTimer__) return;
       const lastSeenMap = new Map();
@@ -531,7 +591,10 @@ window.__ModuleLoader__.load({
 
       const poll = async () => {
         const cfg = loadConfig();
-        if (!cfg.enabled) return;
+        if (!cfg.enabled) {
+          syncTwintailGenerating(false);
+          return;
+        }
         try {
           const twSettings = window.__twintailPlugin__?.getSettings?.() || {};
           const rawFetch = window.__dshOriginalNativeFetch__ || window.fetch;
@@ -558,6 +621,10 @@ window.__ModuleLoader__.load({
           }
           reportedError = false;
           const data = await res.json();
+
+          // Drive Twintail's native generation spinner from DSH's real turn activity.
+          const anyStreamRunning = Array.isArray(data?.requests) && data.requests.some((r) => r.status === 'running');
+          syncTwintailGenerating(Boolean(data?.generating) || anyStreamRunning);
 
           if (data?.hostBootId && data.hostBootId !== lastBootId) {
             lastBootId = data.hostBootId;
@@ -594,9 +661,10 @@ window.__ModuleLoader__.load({
                 const rules = Array.isArray(r.appliedRules) && r.appliedRules.length > 0 ? ` [${r.appliedRules.join('+')}]` : '';
                 const tag = r.bridgeActive ? ' [双马尾已介入]' : '';
                 const tok = `In:${r.inputTokens || 0}/Out:${r.outputTokens || 0} tok`;
+                const shownChars = r.deliveryConverted ? r.deliveredChars || 0 : r.chars || 0;
                 const detail =
                   r.status === 'done'
-                    ? ` · ${r.chars || 0}字 · ${tok} · ${r.durationMs || 0}ms`
+                    ? ` · ${shownChars}字${r.deliveryConverted ? '（已转正文）' : ''} · ${tok} · ${r.durationMs || 0}ms`
                     : r.status === 'cancelled'
                       ? ` · ${r.durationMs || 0}ms · 已取消${r.partialChars ? `（部分输出 ${r.partialChars} 字）` : ''}${r.cancelReason ? ` · ${r.cancelReason}` : ''}`
                       : r.status === 'error'
@@ -620,7 +688,7 @@ window.__ModuleLoader__.load({
 
       pushGlobalLog('info', '[Host同步] 后台实时请求监控已启动');
       poll();
-      window.__dshTavernHostSyncTimer__ = setInterval(poll, 2000);
+      window.__dshTavernHostSyncTimer__ = setInterval(poll, 400);
     }
 
     function autoBootEnabledScripts() {

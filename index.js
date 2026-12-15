@@ -20,6 +20,25 @@ export function apply(ctx) {
   let seq = 0;
   let toolRegistered = false;
   let recentToolRegistrations = [];
+  const activeAgents = new Set();
+
+  // Track full-turn activity (including local tool execution between model steps).
+  ctx.on('agent/status', (payload) => {
+    try {
+      if (!payload || !payload.agent) return;
+      if (payload.status === 'running') activeAgents.add(payload.agent);
+      else activeAgents.delete(payload.agent);
+    } catch {
+      // ignore
+    }
+  });
+  ctx.on('agent/disposed', (payload) => {
+    try {
+      if (payload && payload.agent) activeAgents.delete(payload.agent);
+    } catch {
+      // ignore
+    }
+  });
 
   const hostState = {
     enabled: true,
@@ -184,10 +203,7 @@ export function apply(ctx) {
         },
       });
       toolRegistered = true;
-      subCtx.effect(() => () => {
-        toolRegistered = false;
-        dispose();
-      });
+      subCtx.effect(() => dispose);
     } catch (err) {
       toolRegistered = false;
       console.warn('[tavern-helper] tools.register(twintail_delivery) failed:', err);
@@ -226,6 +242,8 @@ export function apply(ctx) {
       toolNames: [],
       toolUsed: false,
       twintailDeliveryUsed: false,
+      deliveryConverted: false,
+      deliveredChars: 0,
       hostBootId,
     };
     recentRequests.unshift(entry);
@@ -249,6 +267,43 @@ export function apply(ctx) {
       }
     }
 
+    function recordDelivery(content, mode) {
+      recentToolRegistrations.push({ at: Date.now(), chars: content.length, mode });
+      if (recentToolRegistrations.length > 30) recentToolRegistrations.shift();
+    }
+
+    /**
+     * Convert a carrier tool-call block emitted by the model into a normal
+     * assistant text block, so the reply renders in the chat body instead of
+     * a tool-call card. Returns null when the block is not a usable carrier.
+     */
+    function convertDeliveryBlock(state) {
+      const name = state.name || state.block?.name || '';
+      if (name !== 'twintail_delivery') return null;
+      const rawArgs =
+        state.block && typeof state.block.arguments === 'string'
+          ? state.block.arguments
+          : state.args;
+      if (typeof rawArgs !== 'string' || rawArgs.trim() === '') return null;
+      let parsed;
+      try {
+        parsed = JSON.parse(rawArgs);
+      } catch {
+        return null;
+      }
+      const content = parsed && typeof parsed.content === 'string' ? parsed.content : '';
+      if (!content) return null;
+      entry.deliveryConverted = true;
+      entry.deliveredChars = content.length;
+      entry.twintailDeliveryUsed = true;
+      recordDelivery(content, 'stream-to-text');
+      return [
+        { type: 'block-start', index: state.index, blockType: 'text' },
+        { type: 'text-delta', index: state.index, text: content },
+        { type: 'block-end', index: state.index, block: { type: 'text', text: content } },
+      ];
+    }
+
     let stream;
     try {
       stream = next();
@@ -263,6 +318,16 @@ export function apply(ctx) {
     }
 
     return (async function* () {
+      // Pending carrier tool-call blocks are buffered until block-end so a
+      // twintail_delivery call can be rewritten into a plain text block.
+      const pendingToolBlocks = new Map();
+      const flushPendingRaw = function* () {
+        for (const st of pendingToolBlocks.values()) {
+          for (const raw of st.raw) yield raw;
+        }
+        pendingToolBlocks.clear();
+      };
+
       try {
         for await (const chunk of stream) {
           if (!chunk || typeof chunk !== 'object') {
@@ -272,11 +337,16 @@ export function apply(ctx) {
           if (entry.firstByteMs === null) entry.firstByteMs = Date.now() - startedAt;
           entry.frames += 1;
 
+          const chunkIndex = typeof chunk.index === 'number' ? chunk.index : null;
+          const isToolStart = chunk.type === 'block-start' && chunk.blockType === 'tool-call';
+          const isToolDelta = chunk.type === 'tool-call-delta';
+          const isToolEnd = chunk.type === 'block-end' && chunk.block && chunk.block.type === 'tool-call';
+
           if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
             entry.chars += chunk.text.length;
           } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
             entry.reasoningChars += chunk.text.length;
-          } else if (chunk.type === 'tool-call-delta') {
+          } else if (isToolDelta) {
             if (typeof chunk.name === 'string') recordToolName(chunk.name);
             if (typeof chunk.argumentsDelta === 'string') entry.chars += chunk.argumentsDelta.length;
           } else if (chunk.type === 'block-end' && chunk.block) {
@@ -305,7 +375,69 @@ export function apply(ctx) {
               }
             }
           }
+
+          // ---- blocking carrier-tool conversion ----
+          if (isToolStart || isToolDelta || isToolEnd) {
+            if (chunkIndex === null || chunkIndex < 0) {
+              yield chunk;
+              continue;
+            }
+            let st = pendingToolBlocks.get(chunkIndex);
+            if (!st) {
+              st = { index: chunkIndex, raw: [], args: '', name: '', block: null };
+              pendingToolBlocks.set(chunkIndex, st);
+            }
+            st.raw.push(chunk);
+            if (isToolStart) {
+              // Wait for deltas/block-end to learn name and full arguments.
+              continue;
+            }
+            if (isToolDelta) {
+              if (typeof chunk.name === 'string' && chunk.name) st.name = chunk.name;
+              if (typeof chunk.argumentsDelta === 'string') st.args += chunk.argumentsDelta;
+              // Known non-carrier tool can be forwarded immediately.
+              if (st.name && st.name !== 'twintail_delivery') {
+                pendingToolBlocks.delete(chunkIndex);
+                for (const raw of st.raw) yield raw;
+              }
+              continue;
+            }
+            if (isToolEnd) {
+              st.block = chunk.block;
+              if (chunk.block.name) st.name = chunk.block.name;
+              pendingToolBlocks.delete(chunkIndex);
+              const converted = convertDeliveryBlock(st);
+              if (converted) {
+                for (const c of converted) yield c;
+              } else {
+                for (const raw of st.raw) yield raw;
+              }
+              continue;
+            }
+          }
+
+          if (chunk.type === 'finish') {
+            if (pendingToolBlocks.size > 0) {
+              for (const c of flushPendingRaw()) yield c;
+            }
+            // If any carrier block was converted to text, drop replay metadata
+            // that still describes the original tool-call block layout.
+            if (entry.deliveryConverted && chunk.replayState !== undefined) {
+              const { replayState: _drop, ...rest } = chunk;
+              yield rest;
+            } else {
+              yield chunk;
+            }
+            continue;
+          }
+
           yield chunk;
+        }
+
+        // Flush any unresolved buffered tool blocks if the provider ended
+        // without block-end (DSH will surface its normal validation error).
+        if (pendingToolBlocks.size > 0) {
+          for (const c of flushPendingRaw()) yield c;
         }
 
         // The stream reached its natural end. Decide the final status from the
@@ -407,13 +539,17 @@ export function apply(ctx) {
           toolNames: r.toolNames,
           toolUsed: r.toolUsed,
           twintailDeliveryUsed: r.twintailDeliveryUsed,
+          deliveryConverted: r.deliveryConverted,
+          deliveredChars: r.deliveredChars,
           hostBootId: r.hostBootId,
         }));
 
+        const anyStreamRunning = recentRequests.some((r) => r.status === 'running');
         return Response.json({
           ok: true,
           hostBootId,
           bridgeActive: bridgeConfigured(),
+          generating: activeAgents.size > 0 || anyStreamRunning,
           toolDelivery: {
             registered: toolRegistered,
             forced: hostState.settings.toolForceCall === true,
