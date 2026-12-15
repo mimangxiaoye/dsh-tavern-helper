@@ -12,6 +12,7 @@ window.__ModuleLoader__.load({
     const globalLogBuffer = window.__dshTavernLogs__ || (window.__dshTavernLogs__ = []);
     const logSubscribers = new Set();
     const syncedTwintailSnapshot = window.__dshTwintailSyncedSnap__ || (window.__dshTwintailSyncedSnap__ = new Map());
+    let lastReportedModelKey = null;
 
     function injectTwintailEnhancementStyle(perfBoostEnabled = true) {
       const styleId = 'dsh-twintail-perf-copy-style';
@@ -180,19 +181,47 @@ window.__ModuleLoader__.load({
       return [{ name: fileName, code: rawCode }];
     }
 
+    // Read-only emergency fallback for an older Host that does not yet expose
+    // `data.model`. DSH's model button may start with unrelated badge text
+    // (for example "1214"), so never take its first whitespace token. Prefer
+    // the structured aria-label/title and only accept a recognised model name.
+    function parseDshModelLabel(raw) {
+      const label = String(raw || '').replace(/\s+/g, ' ').trim();
+      if (!label) return '';
+      const labelled = label.match(/(?:选择模型|当前模型)[，,：:\s]+(?:当前\s*)?([^，,·|]+?)(?:[，,]\s*(?:推理等级|思考|Effort)|$)/i);
+      if (labelled && labelled[1] && !/^\d+$/.test(labelled[1].trim())) return labelled[1].trim();
+      const known = label.match(/(?:DeepSeek|Gemini|Claude|GPT|Qwen|GLM|Kimi|Doubao|Llama|Mistral|Grok)[A-Za-z0-9_.\-]*(?:\s+[A-Za-z0-9_.\-]+)*/i);
+      if (!known) return '';
+      return known[0]
+        .replace(/\s+(?:High|Medium|Low|Minimal|Auto|XHigh)$/i, '')
+        .replace(/(Flash|Pro|Lite|Mini|Max|Chat|Reasoner)(High|Medium|Low|Minimal|Auto|XHigh)$/i, '$1')
+        .trim()
+        .slice(0, 64);
+    }
+
     function detectDshModelFromDom() {
       try {
         const buttons = Array.from(document.querySelectorAll('button'));
         for (const btn of buttons) {
-          const txt = (btn.textContent || '').trim();
-          if (/gemini|claude|gpt|deepseek|argon|hydrogen|o1|o3|qwen|llama/i.test(txt) && txt.length < 64) {
-            return txt.split(/\s+/)[0];
+          const attrText = [
+            typeof btn.getAttribute === 'function' ? btn.getAttribute('aria-label') : '',
+            typeof btn.getAttribute === 'function' ? btn.getAttribute('title') : '',
+            btn.title || '',
+          ];
+          for (const raw of attrText) {
+            const parsed = parseDshModelLabel(raw);
+            if (parsed) return parsed;
+          }
+          const txt = String(btn.innerText || btn.textContent || '').trim();
+          if (txt.length <= 96) {
+            const parsed = parseDshModelLabel(txt);
+            if (parsed) return parsed;
           }
         }
       } catch {
         // ignore
       }
-      return 'gemini-4-hydrogen';
+      return '';
     }
 
     function ensureGlobalShims() {
@@ -234,7 +263,7 @@ window.__ModuleLoader__.load({
         substitudeMacros: (s) => s,
       };
 
-      const currentModel = detectDshModelFromDom();
+      const currentModel = detectDshModelFromDom() || 'unknown';
       const chatCompletionSettings = window.__dshChatCompletionSettings__ || (window.__dshChatCompletionSettings__ = {
         chat_completion_source: 'custom',
         custom_api_format: 'openai',
@@ -242,7 +271,9 @@ window.__ModuleLoader__.load({
         openai_model: currentModel,
         google_model: currentModel,
         claude_model: currentModel,
+        deepseek_model: currentModel,
         model: currentModel,
+        model_id: '',
       });
 
       const sillyTavernShim = {
@@ -273,6 +304,91 @@ window.__ModuleLoader__.load({
       window.toastr = toastrShim;
 
       return { tavernHelperShim, sillyTavernShim, toastrShim, eventListeners };
+    }
+
+    // Align Twintail's SillyTavern-compatible context with the model DSH is
+    // really using. Host provides the authoritative selection and its live
+    // catalog display name; the DOM reader above is only an old-Host fallback.
+    function syncTwintailModel(data) {
+      const info = data?.model && typeof data.model === 'object' ? data.model : null;
+      const selection = data?.selection && typeof data.selection === 'object' ? data.selection : null;
+      const provider = info?.provider || selection?.provider || '';
+      const apiModel = info?.model || info?.id || selection?.model || '';
+      const displayName =
+        info?.displayName ||
+        info?.name ||
+        selection?.displayName ||
+        selection?.name ||
+        apiModel ||
+        detectDshModelFromDom();
+      if (!displayName) return '';
+      const reasoningEffort = info?.reasoningEffort || selection?.reasoningEffort || '';
+      const reasoningName = info?.reasoningName || selection?.reasoningName || reasoningEffort || '';
+      const source = info?.source || selection?.source || 'dom';
+      const label = info?.label || (reasoningName ? `${displayName} · ${reasoningName}` : displayName);
+      const key = `${provider}|${apiModel}|${displayName}|${reasoningEffort}|${source}`;
+
+      try {
+        const ctxObj = window.SillyTavern?.getContext?.();
+        const settings = ctxObj?.chatCompletionSettings || window.__dshChatCompletionSettings__;
+        if (settings) {
+          settings.chat_completion_source = settings.chat_completion_source || 'custom';
+          settings.custom_api_format = settings.custom_api_format || 'openai';
+          settings.model = displayName;
+          settings.model_id = apiModel;
+          settings.custom_model = displayName;
+          settings.openai_model = displayName;
+          settings.google_model = displayName;
+          settings.vertexai_model = displayName;
+          settings.openrouter_model = displayName;
+          settings.claude_model = displayName;
+          settings.deepseek_model = displayName;
+          settings.moonshot_model = displayName;
+          settings.reasoning_effort = reasoningEffort;
+          settings.reasoningEffort = reasoningEffort;
+          settings.reasoning_effort_name = reasoningName;
+        }
+      } catch {
+        // ignore shim update failures
+      }
+      window.__dshDetectedModelInfo__ = {
+        provider,
+        apiModel,
+        name: info?.name || selection?.name || displayName,
+        displayName,
+        reasoningEffort,
+        reasoningName,
+        label,
+        source,
+        catalog: Array.isArray(data?.models) ? data.models : [],
+      };
+      if (key !== lastReportedModelKey) {
+        lastReportedModelKey = key;
+        const sourceLabel =
+          source === 'agent'
+            ? '当前会话'
+            : source === 'default'
+              ? 'DSH 默认选择'
+              : source === 'request'
+                ? '最近真实请求'
+                : '界面兜底';
+        pushGlobalLog(
+          'info',
+          `[模型识别] ${label}（${provider || 'dsh'}/${apiModel || displayName}${reasoningName ? ` · 推理 ${reasoningName}` : ''} · 来源：${sourceLabel}）`
+        );
+        // Twintail renders its "当前模型识别" card from this shim when its
+        // panel syncs. Refresh an already-open panel through the same public
+        // entry the log bridge uses, so a model switch updates immediately.
+        try {
+          const tw = window.__twintailPlugin__;
+          if (tw && typeof tw.getPanel === 'function' && tw.getPanel() && typeof tw.setPerfMode === 'function') {
+            tw.setPerfMode(Boolean(tw.getSettings?.().perfMode), { notify: false });
+          }
+        } catch {
+          // ignore UI refresh failures
+        }
+      }
+      return displayName;
     }
 
     function executeScriptEntry(script, forceEnable = false) {
@@ -760,17 +876,7 @@ window.__ModuleLoader__.load({
             );
           }
 
-          const detectedModel = data?.selection?.model || detectDshModelFromDom();
-          if (detectedModel && window.SillyTavern) {
-            const ctxObj = window.SillyTavern.getContext();
-            if (ctxObj?.chatCompletionSettings) {
-              ctxObj.chatCompletionSettings.model = detectedModel;
-              ctxObj.chatCompletionSettings.custom_model = detectedModel;
-              ctxObj.chatCompletionSettings.openai_model = detectedModel;
-              ctxObj.chatCompletionSettings.google_model = detectedModel;
-              ctxObj.chatCompletionSettings.claude_model = detectedModel;
-            }
-          }
+          syncTwintailModel(data);
 
           if (Array.isArray(data?.requests)) {
             const ordered = data.requests.slice().reverse();

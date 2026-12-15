@@ -22,6 +22,16 @@ export function apply(ctx) {
   let seq = 0;
   let toolRegistered = false;
   let recentToolRegistrations = [];
+  let lastActiveAgentKey = null;
+  const modelCatalogCache = new Map();
+  const modelCatalogInflight = new Map();
+  const MODEL_CATALOG_TTL = 60_000;
+  // Friendly names for DSH's bundled DeepSeek routes when the live catalog is
+  // temporarily unavailable (for example while the account is offline).
+  const FALLBACK_MODEL_NAMES = {
+    'deepseek-flash': 'DeepSeek-V4.1-Flash',
+    'deepseek-v4-pro': 'DeepSeek-V4-Pro',
+  };
   // Fallback activity tracking for hosts without the `agents` service.
   // Keyed by the stable agent id so idle transitions always remove the same key.
   const activeAgents = new Set();
@@ -39,12 +49,157 @@ export function apply(ctx) {
     try {
       if (!payload || !payload.agent) return;
       const key = agentKey(payload.agent);
-      if (payload.status === 'running') activeAgents.add(key);
-      else activeAgents.delete(key);
+      if (payload.status === 'running') {
+        activeAgents.add(key);
+        lastActiveAgentKey = key;
+      } else {
+        activeAgents.delete(key);
+      }
     } catch {
       // ignore
     }
   });
+
+  function service(subCtx, name) {
+    const readers = [
+      () => subCtx?.get?.(name),
+      () => ctx.get?.(name),
+      () => subCtx?.[name],
+      () => ctx?.[name],
+    ];
+    for (const read of readers) {
+      try {
+        const value = read();
+        if (value !== undefined && value !== null) return value;
+      } catch {
+        // try the next service access route
+      }
+    }
+    return undefined;
+  }
+
+  async function providerModels(subCtx, provider) {
+    const llm = service(subCtx, 'llm');
+    if (!provider || !llm || typeof llm.listModels !== 'function') return [];
+    const cached = modelCatalogCache.get(provider);
+    if (cached && Date.now() - cached.at < MODEL_CATALOG_TTL) return cached.models;
+    let pending = modelCatalogInflight.get(provider);
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => llm.listModels(provider))
+        .then((list) => {
+          const models = (Array.isArray(list) ? list : []).map((m) => ({
+            provider: m.provider || provider,
+            id: String(m.id || ''),
+            name: String(m.name || m.id || ''),
+            reasoningEfforts: Array.isArray(m.reasoning?.efforts)
+              ? m.reasoning.efforts.map((e) => ({ id: String(e.id || ''), name: String(e.name || e.id || '') }))
+              : [],
+            defaultReasoningEffort:
+              typeof m.reasoning?.defaultEffort === 'string' ? m.reasoning.defaultEffort : null,
+          }));
+          modelCatalogCache.set(provider, { at: Date.now(), models });
+          return models;
+        })
+        .catch(() => {
+          // Cache the empty result briefly so a 400ms Client poll never turns
+          // into a burst of failing catalog requests.
+          const models = [];
+          modelCatalogCache.set(provider, { at: Date.now(), models });
+          return models;
+        })
+        .finally(() => {
+          modelCatalogInflight.delete(provider);
+        });
+      modelCatalogInflight.set(provider, pending);
+    }
+    return pending;
+  }
+
+  async function resolveModelState(subCtx) {
+    const agentsSvc = service(subCtx, 'agents');
+    const defaults = service(subCtx, 'agentDefaultModel');
+    let live = [];
+    try {
+      const listed = agentsSvc?.list?.();
+      if (Array.isArray(listed)) live = listed;
+    } catch {
+      live = [];
+    }
+    const candidates = live.map((agent) => {
+      let current = null;
+      try {
+        current = agent?.model?.current?.() || null;
+      } catch {
+        current = null;
+      }
+      return { agent, key: agentKey(agent), current };
+    });
+    let chosen = candidates.find((c) => c.key === lastActiveAgentKey && c.current) || null;
+    if (!chosen) chosen = candidates.find((c) => c.agent?.status === 'running' && c.current) || null;
+    if (!chosen) chosen = candidates.find((c) => c.current) || null;
+    let selected = chosen?.current || null;
+    let source = chosen ? 'agent' : null;
+    if (!selected && defaults && typeof defaults.currentSelection === 'function') {
+      try {
+        selected = defaults.currentSelection() || null;
+        if (selected) source = 'default';
+      } catch {
+        selected = null;
+      }
+    }
+    const latest = recentRequests.find((r) => r.status === 'done' && r.model && r.model !== 'unknown') || null;
+    if (!selected && latest) {
+      selected = {
+        provider: latest.provider,
+        model: latest.model,
+        reasoningEffort: latest.reasoningEffort || undefined,
+      };
+      source = 'request';
+    }
+    if (!selected) return { selection: null, model: null, models: [] };
+
+    const provider = String(selected.provider || latest?.provider || 'unknown');
+    const modelId = String(selected.model || selected.id || latest?.model || 'unknown');
+    const catalog = await providerModels(subCtx, provider);
+    const info = catalog.find((m) => m.id === modelId) || null;
+    let reasoningEffort = selected.reasoningEffort || null;
+    if (!reasoningEffort && latest && latest.provider === provider && latest.model === modelId) {
+      reasoningEffort = latest.reasoningEffort || null;
+    }
+    if (!reasoningEffort) reasoningEffort = info?.defaultReasoningEffort || null;
+    const reasoningName =
+      (reasoningEffort && info?.reasoningEfforts.find((e) => e.id === reasoningEffort)?.name) ||
+      reasoningEffort ||
+      null;
+    const name = info?.name || FALLBACK_MODEL_NAMES[modelId] || modelId;
+    const label = reasoningName ? `${name} · ${reasoningName}` : name;
+    const model = {
+      provider,
+      id: modelId,
+      model: modelId,
+      name,
+      displayName: name,
+      reasoningEffort,
+      reasoningName,
+      label,
+      source,
+    };
+    return {
+      selection: {
+        provider,
+        model: modelId,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        name,
+        displayName: name,
+        reasoningName,
+        label,
+        source,
+      },
+      model,
+      models: catalog,
+    };
+  }
   ctx.on('agent/disposed', (payload) => {
     try {
       if (payload && payload.agent) activeAgents.delete(agentKey(payload.agent));
@@ -227,6 +382,12 @@ export function apply(ctx) {
       startedAt,
       model,
       provider,
+      reasoningEffort:
+        typeof options?.reasoningEffort === 'string'
+          ? options.reasoningEffort
+          : typeof options?.config?.reasoningEffort === 'string'
+            ? options.config.reasoningEffort
+            : null,
       messageCount,
       purpose: typeof options?.purpose === 'string' ? options.purpose : null,
       bridgeActive: appliedRules.length > 0,
@@ -576,12 +737,8 @@ export function apply(ctx) {
           // ignore malformed query
         }
 
-        let selection = null;
-        try {
-          selection = subCtx.agentDefaultModel?.currentSelection?.() || null;
-        } catch {
-          selection = null;
-        }
+        const modelState = await resolveModelState(subCtx);
+        const selection = modelState.selection;
 
         // Strip bulky sample fields from the list response; the Client only needs metadata.
         const requests = recentRequests.map((r) => ({
@@ -589,6 +746,7 @@ export function apply(ctx) {
           startedAt: r.startedAt,
           model: r.model,
           provider: r.provider,
+          reasoningEffort: r.reasoningEffort,
           messageCount: r.messageCount,
           purpose: r.purpose,
           bridgeActive: r.bridgeActive,
@@ -647,6 +805,8 @@ export function apply(ctx) {
           },
           settings: hostState.settings,
           selection,
+          model: modelState.model,
+          models: modelState.models,
           requests,
         });
       },
